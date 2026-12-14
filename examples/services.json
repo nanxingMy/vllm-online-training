@@ -1,0 +1,9 @@
+{
+  "XDS 示例": {
+    "url": "http://model-host:31015/xds/v1/chat/completions",
+    "health": "/xds/v1/models/",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "headers": {"model_endpoint": "DeepSeek-V4.1-Flash-1017"},
+    "max_tokens": 512
+  }
+}

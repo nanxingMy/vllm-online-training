@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hidden States · 样本管理</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 36 36" width="34" height="34" fill="none">
+          <rect width="36" height="36" rx="10" fill="#6045da" />
+          <path d="M7 13l11-6 11 6-11 6z" fill="white" />
+          <path
+            d="m7 18 11 6 11-6M7 23l11 6 11-6"
+            stroke="#fff"
+            stroke-width="2"
+            stroke-linejoin="round"
+          /></svg
+        >Hidden States
+      </div>
+      <nav>
+        <button id="samples" class="active">样本库</button
+        ><button id="datasets">数据集</button
+        ><button id="jobs">推理采集</button>
+      </nav>
+      <div class="spacer"></div>
+      <span id="source"></span
+      ><button id="refresh" title="刷新数据">↻ 刷新</button>
+    </header>
+    <main>
+      <section id="library">
+        <div class="row">
+          <div>
+            <h1>样本库</h1>
+            <p id="root"></p>
+          </div>
+          <div class="spacer"></div>
+          <button class="primary" id="make">＋ 创建数据集</button>
+        </div>
+        <div id="stats"></div>
+        <div id="warnings"></div>
+        <article>
+          <div class="toolbar">
+            <input
+              type="search"
+              id="search"
+              placeholder="搜索问题、回答或请求 ID"
+              aria-label="搜索样本"
+            /><select id="filter" aria-label="审核状态">
+              <option value="">全部状态</option>
+              <option value="pending">待审核</option>
+              <option value="approved">已通过</option>
+              <option value="excluded">已排除</option></select
+            ><span class="spacer"></span><span id="selection"></span>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>
+                    <input type="checkbox" id="all" aria-label="选择当前页" />
+                  </th>
+                  <th>输入文本 / 请求 ID</th>
+                  <th>Tokens</th>
+                  <th>层号</th>
+                  <th title="最后一层前 256 个位置的 RMS，按样本独立缩放">
+                    末层 RMS
+                  </th>
+                  <th>文件大小</th>
+                  <th>审核状态</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <footer>
+            <span id="count"></span><span class="spacer"></span
+            ><button id="prev">上一页</button><span id="page"></span
+            ><button id="next">下一页</button>
+          </footer>
+        </article>
+      </section>
+      <section id="sets" hidden>
+        <h1>数据集</h1>
+        <p>
+          下载 JSON
+          清单或复制接口地址，交给训练程序。清单固定文件路径与校验值，不复制原始张量。
+        </p>
+        <div id="list"></div>
+      </section>
+      <section id="scheduler" hidden>
+        <h1>推理采集</h1>
+        <p>
+          请求由 Web
+          服务发送。可发送表示模型服务在线且本控制台没有占用该入口，不代表 GPU
+          空闲。
+        </p>
+        <form id="dispatch">
+          <article>
+            <div class="row">
+              <h2>模型服务</h2>
+              <span class="spacer"></span><small id="availability"></small>
+            </div>
+            <div id="nodes"></div>
+          </article>
+          <article>
+            <h2>数据分段</h2>
+            <label>原始推理数据集<select id="dataset" required></select></label>
+            <div class="bounds">
+              <label
+                >起始序号<input type="number" min="1" id="first" required
+              /></label>
+              <label
+                >结束序号（含）<input type="number" min="1" id="last" required
+              /></label>
+            </div>
+            <div class="bounds">
+              <label
+                >并发数<input
+                  id="parallel"
+                  type="number"
+                  min="1"
+                  max="32"
+                  value="1"
+                  required
+              /></label>
+              <label
+                >每秒请求上限（0 不限）<input
+                  id="rate"
+                  type="number"
+                  min="0"
+                  max="100"
+                  value="1"
+                  required
+              /></label>
+            </div>
+            <div id="track"><div id="span"></div></div>
+            <p id="estimate" aria-live="polite"></p>
+            <div class="buttons">
+              <button id="import" type="button">导入 JSONL</button
+              ><input type="file" accept=".jsonl" id="upload" hidden /><button
+                id="send"
+                class="primary"
+                disabled
+              >
+                开始发送
+              </button>
+            </div>
+            <p>每行包含 prompt 或 messages，按非空行从 1 编号。</p>
+          </article>
+        </form>
+        <h2>最近任务</h2>
+        <article id="history"></article>
+      </section>
+    </main>
+    <dialog id="drawer"><div id="detail"></div></dialog>
+    <dialog id="create">
+      <form id="newset">
+        <div class="row">
+          <h2>创建数据集</h2>
+          <button type="button" class="close" aria-label="关闭">×</button>
+        </div>
+        <p id="summary"></p>
+        <label
+          >数据集名称<input
+            required
+            maxlength="80"
+            id="name"
+            placeholder="例如 DeepSeek 四层样本 · 第一批"
+        /></label>
+        <p>
+          仅可加入已通过的样本。创建后清单固定，后续审核变更不会影响已有版本。
+        </p>
+        <button class="primary">生成训练清单</button>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

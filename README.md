@@ -1,223 +1,51 @@
-# vLLM Hidden States 在线采集方案与实现
+# vLLM 在线采集与训练数据管理
 
-> **已知限制**　当前版本在写入队列满时会丢弃整批数据。35 节点连续 10 次请求均返回响应，但只有 4 条通过完整样本校验。使用前请检查 `dropped`、`errors` 和逐请求导出结果。此仓库只包含采集与数据导出代码，镜像增量包需用 `build.py` 生成。
-
-本项目在 XDS 的 vLLM 0.34.0 镜像中接入模型原生 `aux_hidden_states`。调用方沿用原来的聊天接口。Prefill 和 Decode 各自在推理过程中写出按批次划分的 safetensors 文件。需要完整请求样本时，使用响应中的 `id` 和 `usage.total_tokens` 单独导出。
-
-**代码位置**　工作区 `/root/hs-image/`，35 节点 `192.168.31.35:/root/hs-build-1214/`。从 [patch.py](patch.py) 查看接入点，从 [xds_hs.py](xds_hs.py) 阅读采集实现，从 [export_request.py](export_request.py) 查看请求级拼接。
-
-## 1. 部署架构
-
-2026-12-14 核对的部署使用 DeepSeek-V4.1-Flash-1017。Kubernetes 命名空间为 `pipeline-east4-d2`，RayCluster 为 `xds-cluster-kuberay`。四个工作组各运行一个 TP=2 的实例，共 8 张 GPU。单次请求通常经过一个 Prefill 和一个 Decode 实例。
-
-```mermaid
-flowchart TB
-    Client["客户端"] -->|"HTTP · 192.168.31.35:31015"| Svc["ray-svc · 8115 → 8000"]
-    Svc --> FE["XDS Frontend"]
-    FE --> JE["Job Executor · 请求调度"]
-    subgraph Node["35 节点 · KubeRay · 8 GPU"]
-        direction LR
-        P["Prefill × 2<br/>每实例 TP=2 · 共 4 GPU"]
-        D["Decode × 2<br/>每实例 TP=2 · 共 4 GPU"]
-        P -->|"KV Cache 传输"| D
-    end
-    JE -->|"分配预填充任务"| P
-    JE -->|"分配生成任务"| D
-    D -->|"生成结果"| JE
-    JE -->|"响应"| FE
-    FE -->|"id 与 usage"| Client
-    P -.->|"各实例 TP rank 0"| SFS[("SFS · spool/")]
-    D -.->|"各实例 TP rank 0"| SFS
-    SFS --> Export["按需执行 export_request.py"]
-    Client -.->|"响应 ID 和总 token 数"| Export
-    Export --> Sample[("verified/ · 单请求样本")]
-```
-
-实线展示请求、KV 传输和导出路径，虚线展示异步写盘和导出所需的响应信息。**收到 HTTP 响应时，后台线程可能还在写最后几个分片。**
-
-| Ray 工作组 | XDS 资源 | TE_SERVER_PORT | Ray Dashboard Agent |
-|---|---|---:|---:|
-| taskExecutorGroup2prefill1 | prefill-1 | 31700 | 33300 |
-| taskExecutorGroup2prefill2 | prefill-2 | 31701 | 33301 |
-| taskExecutorGroup2decode1 | decode-1 | 31702 | 33302 |
-| taskExecutorGroup2decode2 | decode-2 | 31703 | 33303 |
-
-四个 Pod 使用 hostNetwork，同一节点的端口不能冲突。图中只展示主要数据通路，Ray Head、控制组和 Task Executor Manager 负责资源及执行器管理。
-
-## 2. 采集框架与代码入口
-
-```mermaid
-flowchart TD
-    Load["GPUModelRunner.load_model"] --> Conf{"configure<br/>设置了 VLLM_HS_DIR？"}
-    Conf -->|"否"| Off["原推理流程"]
-    Conf -->|"是"| Layers["Capture.__init__<br/>合并采集层与原有辅助层"]
-    Layers --> Forward["execute_model<br/>模型返回主输出和原生 aux"]
-    Forward --> Split["Capture.split · 按层号分流"]
-    Split -->|"原有辅助层 37 / 38 / 39"| Draft["dSpark 投机解码"]
-    Split -->|"采集层 36 / 37 / 38 / 40"| Pending["TP rank 0 暂存本步张量"]
-    Forward -->|"主输出"| Sample["sample_tokens · 采样与拒绝判定"]
-    Sample -->|"num_rejected"| Submit["Capture.submit"]
-    Pending --> Submit
-    Submit --> Capacity{"队列和字节预算充足？"}
-    Capacity -->|"否"| Drop["丢弃本批 · dropped 加一"]
-    Capacity -->|"是"| Copy["异步复制到 pinned CPU 内存<br/>记录 CUDA Event"]
-    Copy --> Queue["有界队列"]
-    Queue --> Writer["Capture.write · 后台等待事件"]
-    Writer --> Save["Capture.save<br/>剔除拒绝尾部 · 构造有效性掩码"]
-    Save --> Disk[("临时文件原子改名到 spool/")]
-```
-
-以本次 DeepSeek 配置为例，模型一次返回第 36、37、38、39、40 层辅助状态。第 37、38 层同时供采集和 dSpark 使用，第 39 层只送回 dSpark。输出采用模型原生的层边界表示，最后一层采集的是模型提供的辅助状态，不能直接当作最终归一化后的 logits 输入。
-
-| 文件 | 职责与阅读顺序 |
-|---|---|
-| [build.py](build.py) / [Dockerfile](Dockerfile) | 在原镜像上增加 Python 文件和补丁，继承启动命令。已验证 containerd 增量构建路径 |
-| [patch.py](patch.py) | 校验原始 runner 的 SHA256，在 load_model、execute_model、sample_tokens 三处插入调用 |
-| [xds_hs.py](xds_hs.py) | configure 开关、Capture 选层与分流、GPU 到 CPU 复制、后台写盘 |
-| [assemble.py](assemble.py) | 镜像内的严格拼接工具。按完整 worker ID 拼接，遇到额外位置也会拒绝 |
-| [export_request.py](export_request.py) | 构建镜像后新增的独立脚本。按 XDS 响应 ID 匹配两侧分片，裁掉超出用量的尾部，校验并导出 |
-| [test_capture.py](test_capture.py) | 模拟层选取、TP 去重、拒绝 token、多请求拆分、重放掩码、缺失与重复位置测试 |
-| [deploy.py](deploy.py) | 早期 2P1D 零副本模板的补丁生成器，仅作历史参考。它不包含新增的 Decode 组和调优参数，不能用于重建当前 2P2D |
-
-容器内 Python 包根目录为 `/usr/local/lib/python3.12/dist-packages/`。关键路径相对于该目录如下。
-
-- `xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
-- `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 镜像另有 `/opt/hidden-states/assemble.py` 和 `/opt/hidden-states/test_capture.py`。当前镜像不含 `export_request.py`，第 5 节使用标准输入将其传入 Pod。
-
-## 3. 启用采集
-
-在已有工作组的 Pod 模板中合并以下字段。保留原容器参数、环境变量和挂载。35 节点已将 SFS 挂载到 `/mnt/mtp/sfs`，容器与宿主机使用相同目录。其他节点需要预先挂载同一存储并准备可写目录。
-
-```yaml
-# spec.workerGroupSpecs[*].template.spec 中的相关字段
-volumes:
-  - name: hs-sfs
-    hostPath:
-      path: /mnt/mtp/sfs/n30008093/hidden-states
-      type: Directory
-containers:
-  - name: ray-worker
-    image: localhost/xds:hs-1214-fefa9bbc57
-    imagePullPolicy: IfNotPresent
-    volumeMounts:
-      - name: hs-sfs
-        mountPath: /mnt/mtp/sfs/n30008093/hidden-states
-    env:
-      - name: VLLM_HS_DIR
-        value: /mnt/mtp/sfs/n30008093/hidden-states
-      - name: VLLM_HS_LAYERS
-        value: "36,37,38,40"
-      - name: VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS
-        value: "trtllm_batch_decode_mla,fp4_gemm,mxfp8_gemm,flashinfer::trtllm_fp4_block_scale_moe,trtllm_fp4_block_scale_moe"
-```
-
-- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。设置可写绝对路径即可开启。各实例和 TP rank 的层配置应一致。
-- **层号**　从 1 开始计数。省略时默认 `8,16,26`。单独填 `3` 只选第 3 层，`last:3` 选最后 3 层。列表会升序排列，重复、越界或混写 `36,37,38,last:1` 会失败。当前模型共 40 层，换模型时需重新核对层数。
-- **启动调优**　首次部署因 FlashInfer 调优耗时触发约 35 分钟的 XDS 初始化超时。这里列出 35 节点实际使用的跳过列表。它独立于采集开关，可能影响吞吐，尚未做性能对比。
-- **部署范围**　配置片段只描述已有 RayCluster 的 worker 模板。复制到新集群还需完成 XDS 资源登记、工作组副本设置和端口分配。当前本地镜像未推送到 SWR。
-
-## 4. 文件与张量
-
-```text
-/mnt/mtp/sfs/n30008093/hidden-states/
-├── spool/<worker UUID>/<12 位 step>.safetensors   在线写入，每步一份，可含多个请求
-├── verified/<response_id>.safetensors             按请求导出后生成
-└── warmup/<worker UUID>/...                       本次部署手工归档的预热文件
-```
-
-每次初始化采集器都会创建新 UUID。一个目录不能永久对应某张 GPU 或某个工作组。重启后新的预热请求可能出现在 spool 中，当前实现不会自动归档。不要按文件先后顺序直接拼接不同 worker 的数据。
-
-原始格式为 `xds-hs-1`。B 表示请求数，T 表示本批保留的 token 行数，L 表示层数，H 表示隐藏维度。
-
-| 字段 | 形状或类型 | 用途 |
-|---|---|---|
-| metadata.request_ids | JSON 字符串数组 | 与本批请求顺序对应的 worker ID |
-| offsets | [B+1] | 第 i 个请求占用半开区间 offsets[i] 到 offsets[i+1] |
-| prefill_lengths | [B] | 当前 worker 记录的预填充长度 |
-| token_ids / positions | 各 [T] | 输入 token ID 和请求内绝对位置 |
-| hidden_states | [T,L,H] | 模型原始精度，本次为 BF16 |
-| layer_ids | [L] | 张量第二维对应的实际层号 |
-| computed_mask | [T,L] | 滑窗重放未计算的层标记为 false |
-
-本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程最多允许 16 批在途，隐藏张量预算为 2 GiB。预算不足会丢批，后台异常或退出可能导致缺行。日志中检查 `HS enabled`、`saved`、`dropped` 和 `errors`。原始分片无自动清理，需关注容量及小文件数量。
-
-## 5. 从一次推理导出样本
-
-在能访问 35 节点的终端发起请求，记录响应的 `id` 和 `usage.total_tokens`。请求头 `model_endpoint` 必填。
-
-```bash
-curl --noproxy '*' -sS http://192.168.31.35:31015/xds/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -H 'model_endpoint: DeepSeek-V4.1-Flash-1017' \
-  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"只回复 OK"}],"max_tokens":64,"stream":false}'
-```
-
-以下示例使用首次验证时的参数。该请求的原始分片已清理，完整样本仍可直接读取。重新导出时请在 35 节点将 `RID` 和 `TOTAL` 替换为新请求的响应 ID 和总 token 数。脚本读取整个 spool，重复导出同一 ID 会原子替换同名文件。
-
-```bash
-cd /root/hs-build-1214
-NS=pipeline-east4-d2
-HS_DIR=/mnt/mtp/sfs/n30008093/hidden-states
-RID=c2fe5e6952ba44e9bc8b57e0f232ba7e
-TOTAL=53
-POD=$(kubectl -n "$NS" get pods --field-selector=status.phase=Running -o name | grep 'taskexecutorgroup2prefill1-' | head -1)
-kubectl -n "$NS" exec -i "$POD" -c ray-worker -- python3 - "$HS_DIR" "$RID" "$TOTAL" < export_request.py
-```
-
-### 实测对齐过程
-
-示例请求返回 `OK`，输入 41 个 token，生成 12 个 token，无前缀缓存命中。Prefill 和 Decode 的内部 ID 分别以 `-9bee5d9a` 和 `-9b110aa5` 结尾。导出脚本匹配响应 ID 本身或以响应 ID 加连字符开头的 worker ID。
+Web 所在机器读取原始 JSONL，按选定范围向模型服务发送 HTTP 请求。模型节点运行采集镜像，将分片写入共享存储。Web 端按响应 ID 和 token 数拼接样本，校验后供人工审核。训练侧只接收带 SHA-256 的 JSON 清单。
 
 ```mermaid
 flowchart LR
-    P["Prefill · 1 个分片<br/>位置 0–39"] --> Join["按请求切片<br/>合并两侧数据"]
-    D["Decode · 6 个分片<br/>位置 40–53"] --> Join
-    Join --> Cut["保留位置小于 52 的行<br/>原始分片不变"]
-    Cut --> Check{"位置连续且唯一<br/>掩码完整、数值有效？"}
-    Check -->|"通过"| File["verified · BF16<br/>52 × 4 × 5120"]
-    Check -->|"失败"| Stop["报错并停止本次导出"]
+    Input["原始 JSONL"] --> Web["Web 服务 · 分段与限速"]
+    Web -->|HTTP| Model["模型服务 · vLLM"]
+    Model -->|响应 ID 与用量| Web
+    Model --> Spool[("共享 spool")]
+    Spool --> Merge["Web 端拼接与校验"]
+    Web --> Merge
+    Merge --> Verified[("verified 样本")]
+    Verified --> Review["样本审核"]
+    Review --> Manifest["训练数据清单"]
 ```
 
-此导出模式假设最后一个生成 token 不再作为下一步输入，目标行数为 `usage.total_tokens - 1`。本例保留 0–51，裁掉 52、53 两个额外位置。采样器报告的拒绝尾部已在写盘前过滤，异步执行仍可能留下额外行。缓存命中的前缀不会补算。若位置缺失、重复、掩码不全或出现非有限值及全零向量，导出会失败。先等待写盘结束，再检查缓存命中和丢批日志。导出不验证文本重新分词的一致性。
+## 快速开始
 
-在含 PyTorch 和 safetensors 的环境中读取样本。
+1. 按[镜像构建和模型部署说明](docs/capture.md)开启采集。Web 主机和模型节点需要挂载同一份共享存储。
+2. 按[控制台配置](console/README.md)在 Web 主机安装依赖，复制 [services.json](examples/services.json) 并修改模型服务地址。模型节点无需部署请求发送脚本。
+3. 在「推理采集」中导入 JSONL，选择模型服务和起止序号，确认发送。任务完成后在「样本库」审核样本，通过「数据集」导出训练清单。
 
-```python
-from safetensors.torch import load_file
-from pathlib import Path
+## 目录
 
-root = Path("/mnt/mtp/sfs/n30008093/hidden-states")
-data = load_file(root / "verified/c2fe5e6952ba44e9bc8b57e0f232ba7e.safetensors")
-print(data["hidden_states"].shape, data["hidden_states"].dtype)
-print(data["layer_ids"].tolist(), data["computed_mask"].all().item())
-# torch.Size([52, 4, 5120]) torch.bfloat16
-# [36, 37, 38, 40] True
-```
+| 目录 | 职责 |
+|---|---|
+| [hs_capture/](hs_capture/) | 模型侧选层、vLLM 接入和异步写盘 |
+| [console/backend/sender/](console/backend/sender/) | Web 主机导入输入、发送请求、统计结果并触发拼接 |
+| [console/backend/](console/backend/) | 样本校验、文本解码、审核与清单 API |
+| [console/static/](console/static/) | 页面、图表、推理采集和审核交互 |
+| [tools/](tools/) | 请求级拼接及手工导出 |
+| [deploy/](deploy/) | 镜像构建、runner 补丁、RayCluster dry-run |
+| [tests/](tests/) | 单元测试、本地 HTTP 联调、浏览器测试和镜像自测 |
+| [docs/](docs/) | 架构、数据格式、历史部署记录及已知限制 |
 
-## 6. 构建和验证边界
+## 旧命令迁移
 
-基础镜像为 `swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric/xds:master_bnt3_deepseek.20261207180827.BNT3.x86_64`。采集镜像为 `localhost/xds:hs-1214-fefa9bbc57`，manifest 为 `sha256:6c9659c417a76f363f99a66a270fd24d46beaa167b12091ef07d7c630a312610`。
+从仓库根目录运行 `python3 deploy/build.py`、`python3 deploy/ray.py --help` 和 `python3 tools/export_request.py --help`。Dockerfile 留在根目录。镜像内的脚本路径和模型启动参数保持不变。
 
-在已缓存相同基础镜像全部层的节点，从工程目录运行。前两种安装方式任选其一。`hs-delta.tar` 只含增量，不能直接作为完整 Docker 镜像加载。
+## 开发验证
+
+安装控制台依赖后运行 `make check`，需要 uv、Make、Node.js 22.12+ 和 npm。使用 `make format` 统一格式。浏览器联调使用临时数据库、模拟模型服务与合成分片，不调用真实 GPU。
 
 ```bash
-# 方式一：导入现有增量包
-ctr -n k8s.io images import hs-delta.tar
-
-# 方式二：按源码构建并导入，实际标签见生成的 IMAGE 文件
-python3 build.py
-
-# 对当前已部署版本做 CPU 自测，或导出完整镜像供其他节点使用
-ctr -n k8s.io run --rm localhost/xds:hs-1214-fefa9bbc57 hs-test python3 /opt/hidden-states/test_capture.py
-ctr -n k8s.io images export xds-hs-full.tar localhost/xds:hs-1214-fefa9bbc57
+uv pip install playwright
+.venv/bin/playwright install chromium
+PYTHONPATH=. .venv/bin/python tests/browser_sender.py
 ```
 
-| 范围 | 已验证程度 |
-|---|---|
-| DeepSeek-V4.1-Flash-1017 | 35 节点 2P2D、TP=2、dSpark，真实推理和单请求样本已验证 |
-| GLM-5.3 / Glm5Next | 已测原生选层逻辑与模拟层，尚未做真实权重端到端验证 |
-| 执行条件 | GPUModelRunner 生成模式，PP、PCP、DCP 均为 1，关闭 kv_sharing_fast_prefill |
-| 尚未验证 | Dockerfile 独立构建、CUDA Graph 全路径、长期高并发下的吞吐与丢批率 |
-
-参考 [DeepSeek-V2-Lite-Chat 的采集方案与实现](https://github.com/xingwupu-oss/vllm-hidden-states-pd/blob/5ba4c603fa883c917a89abcea890a0f7d01acac0/docs/vllm_hidden_states%E6%96%B9%E6%A1%88%E4%B8%8E%E5%AE%9E%E7%8E%B0_20261125.md)。本项目使用 XDS 请求 ID 和独立的分片格式，读取时请使用本目录提供的工具。
+[镜像自测](docs/capture.md#6-构建和验证边界)单独运行。CPU 测试不能覆盖真实权重、GPU 并发吞吐及长时间写盘的完整率。
