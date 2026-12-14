@@ -1,19 +1,6 @@
 # Hidden States 样本管理
 
-在仓库根目录启动，使用 Python 3.11 或更高版本。界面绑定 127.0.0.1，默认端口 8765。在远程工作区中可将该端口转发到本地浏览器。
-
-```bash
-uv venv .venv
-uv pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3'
-uv pip install -r console/requirements.txt
-cp examples/services.json services.local.json
-# 编辑 services.local.json，填入真实地址与模型名
-export HS_SERVICES=$PWD/services.local.json
-export HS_ROOT=/path/to/hidden-states
-export HS_MODEL=DeepSeek-V4.1-Flash-1017
-export HS_TOKENIZER=/path/to/DeepSeek-V4.1-Flash-1017/v1/tokenizer.json
-.venv/bin/python console/app.py
-```
+安装依赖、启动命令、端口转发及服务检查见[仓库首页的启动 Web 前端](../README.md#启动-web-前端)。本页介绍样本管理、文本解码和接口使用。
 
 - 样本库只读访问 HS_ROOT/verified 中的 xds-hs-assembled-1 文件。刷新时校验位置、维度、有效掩码、非零向量和有限值。BF16、F16 和 F32 均按实际精度读取。首轮读取需要扫描所有文件，面向小批量样本管理。
 - 文本从 token_ids 解码。单模型模式显式设置 HS_MODEL，沿用 DeepSeek 对话模板，显示最后一轮输入和可见回答。没有匹配的分词器时只展示张量信息。RMS 是每个位置每层隐藏向量的均方根。小图只取最后一层的前 256 个位置，详情页可逐位置检查。

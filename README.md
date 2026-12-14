@@ -15,11 +15,85 @@ flowchart LR
     Review --> Manifest["训练数据清单"]
 ```
 
-## 快速开始
+## 启动 Web 前端
 
-1. 按[镜像构建和模型部署说明](docs/capture.md)开启采集。Web 主机和模型节点需要挂载同一份共享存储。
-2. 按[控制台配置](console/README.md)在 Web 主机安装依赖，复制 [services.json](examples/services.json) 并修改模型服务地址。模型节点无需部署请求发送脚本。
-3. 在「推理采集」中导入 JSONL，选择模型服务和起止序号，确认发送。任务完成后在「样本库」审核样本，通过「数据集」导出训练清单。
+在 **Web 主机** 上操作。一个 Python 进程同时提供静态页面和 API。运行控制台无需安装 Node.js、npm、vLLM 或 CUDA，也无需在模型节点安装前端依赖。
+
+### 1. 安装依赖
+
+以下命令适用于 Linux，使用 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11。已有仓库时直接进入仓库根目录，从创建虚拟环境开始。先安装 CPU 版 PyTorch，再安装其余依赖。
+
+```bash
+git clone https://github.com/nanxingMy/vllm-online-training.git
+cd vllm-online-training
+uv venv .venv --python 3.11
+uv pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3'
+uv pip install -r console/requirements.txt
+uv pip check
+```
+
+版本范围以 [console/requirements.txt](console/requirements.txt) 为准。
+
+| 运行依赖 | 用途 |
+|---|---|
+| Flask、Waitress | 提供 Web 页面和 HTTP API |
+| NumPy、safetensors | 读取样本、校验张量、计算各层 RMS |
+| tokenizers | 从 Token ID 还原对话文本 |
+| PyTorch（CPU 版） | 将共享存储中的分片拼接为请求级样本 |
+| SQLite（Python 标准库） | 保存原始输入、任务、审核记录和训练清单 |
+
+### 2. 启动和访问
+
+只想查看页面时，安装完成后即可运行下面的命令。未配置模型服务和共享存储时，页面会提示没有可用服务或存储未连接。
+
+```bash
+.venv/bin/python console/app.py
+```
+
+在 Web 主机上打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。服务只监听回环地址，没有账号系统。若 Web 主机在远端，在**自己电脑**上另开终端执行端口转发，将 `user@web-host` 换成 Web 主机的登录地址，然后打开同一网址。
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@web-host
+```
+
+在启动终端按 `Ctrl+C` 停止。端口被占用时可用 `HS_PORT=8766 .venv/bin/python console/app.py`，并同步调整访问地址及转发端口。每个状态目录只运行一个实例，重启会将未完成任务标记为中断。
+
+### 3. 接入模型服务和共享存储
+
+先按[模型部署说明](docs/capture.md)开启采集。Web 主机需要能访问模型 HTTP 服务、读取共享目录下的 `spool/` 并写入 `verified/`。在仓库根目录首次配置时，复制[服务示例](examples/services.json)。
+
+```bash
+cp examples/services.json services.local.json
+```
+
+编辑 `services.local.json`，将 `model-host` 和端口替换为实际模型服务地址，核对 `model`、`headers.model_endpoint` 和 `health`。每个模型服务使用独立条目。本地配置已加入 Git 忽略规则。
+
+停止预览进程后，在同一终端设置环境变量并启动。将示例路径替换为 Web 主机上的实际挂载路径，`HS_ROOT` 指向 `spool/` 和 `verified/` 的父目录。
+
+```bash
+export HS_SERVICES="$PWD/services.local.json"
+export HS_ROOT=/path/to/hidden-states
+.venv/bin/python console/app.py
+```
+
+| 可选变量 | 默认值或用途 |
+|---|---|
+| `HS_PORT` | HTTP 端口，默认 `8765` |
+| `HS_STATE` | 本地可写目录，默认 `~/.local/share/hs-console`。未设置 `HS_ROOT` 时读取该目录下的 `hidden-states/` |
+| `HS_MODEL`、`HS_TOKENIZER` | 单模型文本预览使用的模型标识和本地 `tokenizer.json` 路径。未配置时仍可查看张量 |
+| `HS_PROFILES` | [多模型解码配置](console/README.md#多模型配置)文件路径，优先于单模型配置 |
+
+环境变量仅在当前终端会话生效。换终端时需重新设置，修改服务配置后需重启。在 Web 主机的另一个终端执行以下命令检查服务。
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8765/api/jobs
+```
+
+返回 JSON 中的 `nodes` 是模型服务列表。空列表时检查 `HS_SERVICES`，出现 `offline` 时核对服务地址、健康检查路径和模型名。`idle` 表示入口可发送请求，不能据此判断 GPU 空闲。
+
+### 4. 发起采集
+
+在「推理采集」导入 [JSONL 原始数据](console/README.md#推理采集)，选择服务和起止序号后点击「开始发送」。任务结束后在「样本库」审核已校验样本，通过「数据集」导出[训练清单](console/README.md#训练交接)。
 
 ## 目录
 
