@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+*.tar
+*.tar.gz
+*.safetensors
+*.log
+/IMAGE
+/model_runner.patched
+/check.json
+/deploy.json
+/rollback.json
+/spool/
+/verified/
+/warmup/
