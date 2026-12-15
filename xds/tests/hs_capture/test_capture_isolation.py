@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -115,3 +116,71 @@ class CaptureIsolationTests(unittest.TestCase):
         ):
             capture = self.capture()
         self.assertEqual(capture.split(["extra", "a", "b"], False), (None, ["a", "b"]))
+
+    def test_failed_setter_and_failed_rollback_restore_native_layout(self):
+        def broken_setter(ids):
+            self.model.aux_hidden_state_layers = (1,)
+            raise RuntimeError("setter failed twice")
+
+        self.model.set_aux_hidden_state_layers = broken_setter
+        with (
+            patch.dict(
+                "sys.modules",
+                {"vllm.distributed": SimpleNamespace(get_tensor_model_parallel_rank=lambda: 0)},
+            ),
+            self.assertLogs("xds_hs", level="ERROR"),
+        ):
+            self.assertIsNone(configure(self.runner))
+        self.assertEqual(self.model.aux_hidden_state_layers, (2, 4))
+        self.assertTrue(self.runner.use_aux_hidden_state_outputs)
+
+    def test_native_only_output_disables_capture_but_preserves_draft(self):
+        capture = self.capture()
+        native = [object(), object()]
+        with self.assertLogs("xds_hs", level="ERROR"):
+            pending, draft = capture.split(native, False)
+        self.assertIsNone(pending)
+        self.assertIs(draft, native)
+        self.assertEqual(capture.split(["extra", *native], False), (None, native))
+
+    def test_copy_failures_stop_staging_even_if_logging_fails(self):
+        capture = self.capture()
+        writer = capture.writer
+        states = [torch.ones(1, 2)] * 2
+        with (
+            patch("torch.empty_like", side_effect=MemoryError) as copy,
+            patch("hs_capture.writer.log.exception", side_effect=OSError),
+        ):
+            for _ in range(8):
+                capture.submit(self.batch, states, torch.tensor([0]))
+        self.assertEqual(copy.call_count, writer.MAX_FAILURES)
+        self.assertTrue(writer.disabled)
+        self.assertEqual((writer.used, writer.inflight), (0, 0))
+        self.assertEqual(capture.split(["extra", "a", "b"], False), (None, ["a", "b"]))
+
+    def test_stalled_storage_does_not_block_shutdown(self):
+
+        capture = self.capture()
+        writer = capture.writer
+        started, unblock, closed = Event(), Event(), Event()
+
+        def stall(*args):
+            started.set()
+            unblock.wait(3)
+
+        def close():
+            capture.close()
+            closed.set()
+
+        try:
+            with patch.object(writer, "save", stall), patch.object(writer, "CLOSE_TIMEOUT", 0.02):
+                capture.submit(self.batch, [torch.ones(1, 2)] * 2, torch.tensor([0]))
+                self.assertTrue(started.wait(1))
+                Thread(target=close, daemon=True).start()
+                self.assertTrue(closed.wait(1))
+                self.assertTrue(writer.thread.is_alive())
+        finally:
+            unblock.set()
+            writer.thread.join(1)
+        self.assertFalse(writer.thread.is_alive())
+        self.assertEqual(writer.inflight, 0)

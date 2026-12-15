@@ -68,7 +68,7 @@ flowchart TD
     Conf -->|"否"| Off["原推理流程"]
     Conf -->|"是"| Layers["Capture.__init__<br/>合并采集层与原有辅助层"]
     Layers --> Forward["execute_model<br/>模型返回主输出和原生 aux"]
-    Forward --> Split["Capture.split · 按层号分流"]
+    Forward --> Split["Capture.draft / select · 按层号分流"]
     Split -->|"原有辅助层 37 / 38 / 39"| Draft["dSpark 投机解码"]
     Split -->|"采集层 36 / 37 / 38 / 40"| Pending["TP rank 0 暂存本步张量"]
     Forward -->|"主输出"| Sample["sample_tokens · 采样与拒绝判定"]
@@ -155,6 +155,8 @@ containers:
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
 - **启动调优**　首次部署因 FlashInfer 调优耗时触发约 35 分钟的 XDS 初始化超时。这里列出 35 节点实际使用的跳过列表。它独立于采集开关，可能影响吞吐，尚未做性能对比。
 - **部署范围**　配置片段只描述已有 RayCluster 的 worker 模板。复制到新集群还需完成 XDS 资源登记、工作组副本设置和端口分配。当前本地镜像未推送到 SWR。
+
+在线采集优先保留推理结果。采集失败或队列已满时，分片可能不完整。连续 3 次写入或拷贝失败后停用当前写入器，退出时最多等待后台写入 1 秒。只将通过完整性校验的样本交给训练。详见[故障隔离边界](../xds/README.md#4-故障隔离边界)。
 
 ## 4. 文件与张量
 

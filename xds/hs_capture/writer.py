@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 import torch
@@ -23,7 +24,15 @@ def marked(rid):
     return isinstance(rid, str) and MARKED.fullmatch(rid) is not None
 
 
+def _log(method, *args):
+    with suppress(Exception):
+        method(*args)
+
+
 class BatchWriter:
+    CLOSE_TIMEOUT = 1.0
+    MAX_FAILURES = 3
+
     def __init__(self, config: CaptureConfig, metadata: dict[str, str], replay_start: int):
         self.config = config
         self.layers = config.layers
@@ -34,41 +43,52 @@ class BatchWriter:
         self.lock = threading.Condition()
         self.inflight = 0
         self.closed = False
+        self.disabled = False
+        self.failures = 0
         self.used = 0
         self.step = self.dropped = self.errors = self.saved = 0
         self.thread = threading.Thread(target=self.write, daemon=True)
         self.thread.start()
         atexit.register(self.close)
 
+    def fail(self, reason):
+        self.errors += 1
+        self.failures += 1
+        if self.config.overflow == "drop" and self.failures >= self.MAX_FAILURES:
+            self.disabled = True
+        if self.failures in (1, self.MAX_FAILURES):
+            _log(log.exception, "HS %s step=%d disabled=%s", reason, self.step, self.disabled)
+
     def reserve(self, size: int) -> bool:
-        """Reserve before allocating pinned buffers. Never block while holding the writer."""
+        """Online producers never wait on disk, queue capacity or logging under the lock."""
         with self.lock:
-            if size > self.config.max_bytes:
-                self.dropped += 1
-                log.error(
-                    "HS oversized batch bytes=%d limit=%d dropped=%d",
-                    size,
-                    self.config.max_bytes,
-                    self.dropped,
-                )
+            if self.closed or self.disabled or not self.thread.is_alive():
                 return False
-            while not self.closed and (
-                self.inflight >= self.config.batches or self.used + size > self.config.max_bytes
-            ):
-                if self.config.overflow == "drop":
-                    self.dropped += 1
-                    if self.dropped == 1 or self.dropped % 100 == 0:
-                        log.warning("HS queue full step=%d dropped=%d", self.step, self.dropped)
-                    return False
-                self.lock.wait()
-            if self.closed:
-                raise RuntimeError("Capture writer is closed")
-            self.inflight += 1
-            self.used += size
-            return True
+            if size <= self.config.max_bytes:
+                while (
+                    self.inflight >= self.config.batches or self.used + size > self.config.max_bytes
+                ):
+                    if self.config.overflow == "drop":
+                        break
+                    self.lock.wait()
+                    if self.closed:
+                        return False
+                else:
+                    self.inflight += 1
+                    self.used += size
+                    return True
+            self.dropped += 1
+        if self.dropped == 1 or self.dropped % 100 == 0:
+            _log(log.warning, "HS capacity exceeded step=%d dropped=%d", self.step, self.dropped)
+        return False
 
     def submit(self, ids, states, n, tokens, positions, starts, rejected, lengths, rows=None):
-        if not ids or (self.config.marked_only and not any(map(marked, ids))):
+        if (
+            self.disabled
+            or self.closed
+            or not ids
+            or (self.config.marked_only and not any(map(marked, ids)))
+        ):
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):
@@ -99,13 +119,14 @@ class BatchWriter:
             self.q.put_nowait((size, event, self.step, list(ids), data))
         except Exception:
             self.release(size)
-            self.errors += 1
-            log.exception("HS copy failed step=%d", self.step)
+            self.fail("copy failed")
 
     def release(self, size):
         with self.lock:
             self.used -= size
             self.inflight -= 1
+            if self.closed and not self.inflight:
+                self.q.put_nowait(None)
             self.lock.notify_all()
 
     def write(self):
@@ -118,8 +139,10 @@ class BatchWriter:
                     self.path.mkdir(parents=True, mode=0o700, exist_ok=True)
                 self.save(step, ids, *data)
                 self.saved += 1
+                self.failures = 0
                 if self.saved == 1 or self.saved % 1000 == 0:
-                    log.warning(
+                    _log(
+                        log.warning,
                         "HS %s saved=%d dropped=%d errors=%d",
                         self.path,
                         self.saved,
@@ -127,9 +150,7 @@ class BatchWriter:
                         self.errors,
                     )
             except Exception:
-                self.errors += 1
-                if self.errors == 1 or self.errors % 100 == 0:
-                    log.exception("HS write failed step=%d", step)
+                self.fail("write failed")
             finally:
                 self.release(size)
                 del item, data
@@ -196,8 +217,11 @@ class BatchWriter:
                 return
             self.closed = True
             self.lock.notify_all()
-            self.lock.wait_for(lambda: self.inflight == 0)
-        self.q.put(None)
-        self.thread.join()
-        log.info("HS closed saved=%s dropped=%s errors=%s", self.saved, self.dropped, self.errors)
+            if not self.inflight:
+                self.q.put_nowait(None)
+        # A stalled filesystem or CUDA event must not hold worker shutdown.
+        timeout = self.CLOSE_TIMEOUT if self.config.overflow == "drop" else None
+        self.thread.join(timeout=timeout)
         atexit.unregister(self.close)
+        if self.thread.is_alive():
+            _log(log.warning, "HS shutdown timeout; remaining batches may be lost")

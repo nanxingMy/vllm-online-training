@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import socket
+from contextlib import suppress
 from pathlib import Path
 
 from hs_capture.config import CaptureConfig
@@ -12,8 +13,10 @@ from hs_capture.writer import BatchWriter
 log = logging.getLogger("xds_hs")
 
 
-class RestoreError(RuntimeError):
-    """The original model configuration could not be restored safely."""
+def _report(message):
+    # Logging handlers are optional too, including during worker shutdown.
+    with suppress(Exception):
+        log.exception(message)
 
 
 def configure(runner):
@@ -24,10 +27,8 @@ def configure(runner):
         from vllm.distributed import get_tensor_model_parallel_rank
 
         return Capture(runner, Path(root), get_tensor_model_parallel_rank())
-    except RestoreError:
-        raise
     except Exception:
-        log.exception("HS disabled: initialization failed")
+        _report("HS disabled: initialization failed")
         return None
 
 
@@ -53,7 +54,9 @@ class Capture:
             holder, "aux_hidden_state_layers"
         ):
             raise ValueError(f"{type(model).__name__} must support native auxiliary layers")
-        previous = tuple(holder.aux_hidden_state_layers or ())
+        old_layers = holder.aux_hidden_state_layers
+        previous = tuple(old_layers or ())
+        old_flag = runner.use_aux_hidden_state_outputs
         original = previous if runner.use_aux_hidden_state_outputs else ()
         if runner.use_aux_hidden_state_outputs and not original:
             raise RuntimeError("Cannot identify speculator aux layers")
@@ -72,40 +75,70 @@ class Capture:
             tp_rank=str(rank),
         )
         self.writer = None
-        if previous != self.all_layers:
-            try:
+        self.draft_indices = tuple(self.all_layers.index(i) for i in original)
+        self.capture_indices = tuple(self.all_layers.index(i) for i in layers)
+        self.disabled = False
+        try:
+            if previous != self.all_layers:
                 model.set_aux_hidden_state_layers(self.all_layers)
                 if tuple(holder.aux_hidden_state_layers) != self.all_layers:
                     raise ValueError("Model did not enable requested aux layers")
+            runner.use_aux_hidden_state_outputs = True
+        except Exception:
+            # Some model setters mutate the holder before raising. Restore both
+            # pieces of native state, even when the setter also rejects rollback.
+            with suppress(Exception):
+                runner.use_aux_hidden_state_outputs = old_flag
+            try:
+                if tuple(holder.aux_hidden_state_layers or ()) != previous:
+                    model.set_aux_hidden_state_layers(previous)
+                if tuple(holder.aux_hidden_state_layers or ()) != previous:
+                    raise ValueError("Unexpected restored layers")
             except Exception:
-                try:
-                    if tuple(holder.aux_hidden_state_layers or ()) != previous:
-                        model.set_aux_hidden_state_layers(previous)
-                    if tuple(holder.aux_hidden_state_layers or ()) != previous:
-                        raise RestoreError("Unexpected restored layers")
-                except Exception as exc:
-                    raise RestoreError("Cannot restore original auxiliary layers") from exc
-                raise
-        runner.use_aux_hidden_state_outputs = True
-        log.warning("HS enabled %s original=%s dir=%s", self.meta, original, root)
-        # Keep the same native output layout on every TP rank even if storage fails.
+                holder.aux_hidden_state_layers = (
+                    list(previous) if isinstance(old_layers, list) else old_layers
+                )
+            raise
+
+        # The native route must survive every subsequent capture-side failure.
         if not rank:
             try:
                 self.writer = BatchWriter(config, self.meta, self.cut)
             except Exception:
-                log.exception("HS writer unavailable; preserving native output routing")
+                _report("HS writer unavailable; preserving native output routing")
+        with suppress(Exception):
+            log.warning("HS configured layers=%s original=%s", layers, original)
+
+    def disable(self, reason):
+        if not self.disabled:
+            self.disabled = True
+            _report(reason)
+
+    def draft(self, aux):
+        """Route native outputs even when the writer is permanently disabled."""
+        if not self.original:
+            return None
+        if type(aux) in (list, tuple) and len(aux) == len(self.all_layers):
+            return [aux[i] for i in self.draft_indices]
+        # A backend returning only its native outputs needs no remapping.
+        return aux
 
     def split(self, aux, dummy):
-        if aux is None or len(aux) != len(self.all_layers):
-            if not self.original:
-                return None, None
-            raise RuntimeError("Cannot safely identify the speculator auxiliary layers")
-        by_id = dict(zip(self.all_layers, aux))
-        pending = None if dummy or self.writer is None else [by_id[i] for i in self.layers]
-        return pending, [by_id[i] for i in self.original] or None
+        return self.select(aux, dummy), self.draft(aux)
+
+    def select(self, aux, dummy):
+        if dummy or self.disabled or self.writer is None or self.writer.disabled:
+            return None
+        try:
+            if not isinstance(aux, (list, tuple)) or len(aux) != len(self.all_layers):
+                raise ValueError("Unexpected auxiliary layer layout")
+            return [aux[i] for i in self.capture_indices]
+        except Exception:
+            self.disable("HS disabled: cannot select capture layers")
+            return None
 
     def submit(self, batch, states, rejected):
-        if self.writer is None:
+        if self.disabled or self.writer is None:
             return
         try:
             replay = getattr(self.replay, "replay_batch", None)
@@ -121,9 +154,7 @@ class Capture:
                 replay.rows if replay is not None else None,
             )
         except Exception:
-            self.writer.errors += 1
-            if self.writer.errors == 1 or self.writer.errors % 100 == 0:
-                log.exception("HS skipped batch; inference continues")
+            self.writer.fail("skipped batch")
 
     def close(self):
         if self.writer is not None:

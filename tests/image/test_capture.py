@@ -52,7 +52,7 @@ def main():
     check_queue()
     assert "self._hs.submit" in inspect.getsource(GPUModelRunner.sample_tokens)
     assert "configure(self)" in inspect.getsource(GPUModelRunner.load_model)
-    assert "self._hs.split" in inspect.getsource(GPUModelRunner.execute_model)
+    assert "self._hs.select" in inspect.getsource(GPUModelRunner.execute_model)
     os.environ.pop("VLLM_HS_DIR", None)
     assert configure(None) is None
 
