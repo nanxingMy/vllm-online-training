@@ -15,7 +15,9 @@ const labels = {
   stopped: "已停止",
   interrupted: "服务中断",
   failed: "执行失败",
-  unknown: "状态待核实",
+  unknown: "监测异常",
+  high: "业务繁忙",
+  recovering: "恢复观察",
   unavailable: "节点不可用",
 };
 let datasets = [],
@@ -89,12 +91,25 @@ function render({ nodes, jobs }) {
     button.setAttribute("aria-pressed", n.name === selected);
     const state = element("span", labels[n.status]);
     state.className = n.status;
-    button.append(element("strong", n.name), state, element("small", n.label));
+    button.append(
+      element("strong", n.name),
+      state,
+      element("small", n.label + " · " + n.load.reason),
+    );
     button.onclick = () => {
       selected = n.name;
+      $("tokens").value = n.max_tokens;
       render({ nodes, jobs });
     };
     $("nodes").append(button);
+  }
+  const chosen = available.find((n) => n.name === selected);
+  if (chosen) {
+    $("tokens").max = chosen.max_tokens;
+    $("tokens").value = Math.min(
+      $("tokens").valueAsNumber || chosen.max_tokens,
+      chosen.max_tokens,
+    );
   }
   $("history").replaceChildren();
   if (!jobs.length) $("history").append(element("p", "暂无任务记录"));
@@ -103,10 +118,13 @@ function render({ nodes, jobs }) {
     row.className = "jobline";
     row.append(
       element("strong", job.node),
-      element("span", job.name),
+      element("span", job.title || job.name),
       element("span", "第 " + job.first + " – " + job.last + " 条"),
       element("small", new Date(job.created).toLocaleString()),
-      element("b", labels[job.status]),
+      element(
+        "b",
+        job.hold && job.status === "running" ? "自动暂停" : labels[job.status],
+      ),
     );
     const totals = element(
       "div",
@@ -121,6 +139,29 @@ function render({ nodes, jobs }) {
     );
     if (["done", "partial", "stopped"].includes(job.status))
       totals.append(" · 缺失 " + (job.succeeded - job.captured));
+    if (job.status === "running" || job.status === "paused") {
+      totals.append(
+        " · 在途 " +
+          job.inflight +
+          " · 并发上限 " +
+          job.current_parallel +
+          " · " +
+          (job.current_rate
+            ? job.current_rate + " 条/秒"
+            : job.current_parallel
+              ? "不限速"
+              : "等待"),
+      );
+      if (job.hold && job.status === "running")
+        totals.append(element("strong", job.hold));
+    } else if (
+      job.succeeded &&
+      ["done", "partial", "stopped"].includes(job.status)
+    ) {
+      totals.append(
+        " · 完整率 " + ((job.captured * 100) / job.succeeded).toFixed(1) + "%",
+      );
+    }
     totals.className = "progress";
     const link = element("a", "请求明细");
     link.href = "/api/jobs/" + job.id + "/results";
@@ -153,33 +194,28 @@ function render({ nodes, jobs }) {
   }
   preview();
 }
-async function poll(id) {
-  if (id !== revision || $("scheduler").hidden) return;
-  try {
-    const result = await api("jobs");
-    if (id === revision) render(result);
-  } catch {
-    if (id === revision) {
-      render({ nodes: [], jobs: [] });
-      $("nodes").textContent = "节点状态读取失败，正在重试";
-    }
-  } finally {
-    if (id === revision) timer = setTimeout(() => poll(id), 5000);
-  }
-}
-export async function scheduler(datasetId) {
-  clearTimeout(timer);
-  const id = ++revision;
+function updateInputs(data, datasetId) {
   const previous = $("dataset").value;
-  $("send").disabled = true;
-  const data = await api("inputs");
-  if (id !== revision) return;
+  if (
+    !datasetId &&
+    $("dataset").options.length &&
+    JSON.stringify(data) === JSON.stringify(datasets)
+  )
+    return;
   datasets = data;
   $("dataset").replaceChildren();
   for (const s of datasets) {
     const option = element(
       "option",
-      s.name + " · " + s.count + " 条 · " + s.id.slice(0, 8),
+      s.name +
+        " · " +
+        s.count +
+        " 条 · 已发送 " +
+        s.sent +
+        " · 剩余 " +
+        (s.count - s.sent) +
+        " · " +
+        s.id.slice(0, 8),
     );
     option.value = s.id;
     $("dataset").append(option);
@@ -189,7 +225,31 @@ export async function scheduler(datasetId) {
   if (datasets.some((s) => s.id === (datasetId || previous)))
     $("dataset").value = datasetId || previous;
   if (previous !== $("dataset").value || !current() || datasetId) reset();
-  await poll(id);
+}
+
+async function poll(id, datasetId) {
+  if (id !== revision || $("scheduler").hidden) return;
+  try {
+    const result = await api("jobs");
+    const inputs = await api("inputs");
+    if (id === revision) {
+      updateInputs(inputs, datasetId);
+      render(result);
+    }
+  } catch {
+    if (id === revision) {
+      render({ nodes: [], jobs: [] });
+      $("nodes").textContent = "数据读取失败，正在重试";
+    }
+  } finally {
+    if (id === revision) timer = setTimeout(() => poll(id), 5000);
+  }
+}
+export async function scheduler(datasetId, service) {
+  if (service) selected = service;
+  clearTimeout(timer);
+  $("send").disabled = true;
+  await poll(++revision, datasetId);
 }
 $("dataset").onchange = reset;
 $("first").oninput = $("last").oninput = preview;
@@ -216,6 +276,8 @@ $("dispatch").onsubmit = async (e) => {
   try {
     await api("jobs", {
       node: selected,
+      title: $("title").value,
+      max_tokens: $("tokens").valueAsNumber,
       ...range,
       parallel: $("parallel").valueAsNumber,
       rate: $("rate").valueAsNumber,

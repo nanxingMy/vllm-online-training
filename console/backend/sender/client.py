@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import uuid
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,8 +12,40 @@ from urllib.parse import urlsplit
 def load_services():
     source = os.getenv("HS_SERVICES")
     services = json.loads(Path(source).read_text()) if source else {}
+    if not isinstance(services, dict):
+        raise ValueError("Expected a mapping of services")
+    targets = set()
     for name, service in services.items():
+        if not isinstance(service, dict) or not isinstance(service.get("url"), str):
+            raise ValueError("Missing service URL")
+        maximum = service.get("max_tokens", 512)
+        if type(maximum) is not int or maximum < 1 or not isinstance(service.get("model"), str):
+            raise ValueError("Invalid model or token cap")
+        metrics = service.get("metrics")
+        if isinstance(metrics, dict) and urlsplit(metrics.get("url", "")).scheme not in (
+            "http",
+            "https",
+        ):
+            raise ValueError("Invalid monitoring URL")
         url = urlsplit(service["url"])
+        target = (url.hostname, url.port, url.path, service["model"])
+        if target in targets:
+            raise ValueError("Duplicate service target")
+        targets.add(target)
+        if service.get("metrics_format", "json") not in ("prometheus_text", "json"):
+            raise ValueError("Unknown metrics format")
+        if not isinstance(service.get("headers", {}), dict):
+            raise ValueError("Expected a mapping of HTTP headers")
+        if (
+            metrics is not None
+            and not isinstance(metrics, dict)
+            and not (
+                isinstance(metrics, str)
+                and metrics.startswith("/")
+                and not metrics.startswith("//")
+            )
+        ):
+            raise ValueError("Expected a local metrics path or a URL configuration")
         if (
             not name
             or url.scheme not in ("http", "https")
@@ -24,22 +57,38 @@ def load_services():
     return services
 
 
-def call(service, body=None):
+def call(service, body=None, *, path=None, monitor=False, text=False):
     url = urlsplit(service["url"])
+    target = url.path or "/"
+    if url.query:
+        target += "?" + url.query
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    conn = connection(url.hostname, url.port, timeout=4 if body is None else 180)
+    conn = connection(url.hostname, url.port, timeout=2 if body is None else 180)
     headers = {"Content-Type": "application/json", **service.get("headers", {})}
     if key := service.get("token_env"):
         headers["Authorization"] = "Bearer " + os.environ[key]
     try:
         if body is None:
-            conn.request("GET", service.get("health", "/v1/models"), headers=headers)
+            conn.request(
+                "GET",
+                target if monitor else path or service.get("health", "/v1/models"),
+                headers=headers,
+            )
         else:
-            conn.request("POST", url.path, json.dumps(body).encode(), headers)
+            headers["X-Hidden-States-Capture"] = "true"
+            headers["X-Request-Id"] = "hs_" + uuid.uuid4().hex
+            if service.get("request_id_body") is True:
+                body["request_id"] = headers["X-Request-Id"]
+            conn.request("POST", target, json.dumps(body).encode(), headers)
         response = conn.getresponse()
         if response.status != 200:
+            response.close()
             raise ValueError(f"HTTP {response.status}")
-        return json.loads(response.read(16 * 1024 * 1024))
+        with response:
+            payload = response.read(16 * 1024 * 1024 + 1)
+            if len(payload) > 16 * 1024 * 1024:
+                raise ValueError("Response too large")
+            return payload.decode() if text else json.loads(payload)
     finally:
         conn.close()
 
@@ -54,7 +103,7 @@ def available(service):
             and m.get("status", "ACTIVE") == "ACTIVE"
             for m in models
         )
-    except (OSError, HTTPException, ValueError, KeyError):
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return False
 
 

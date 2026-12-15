@@ -8,6 +8,7 @@ from werkzeug.serving import make_server
 case = SenderTests()
 case.setUp()
 try:
+    (case.root / "verified").mkdir()
     app = case.app
     server = make_server("127.0.0.1", 0, app)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -19,7 +20,11 @@ try:
         page.set_default_timeout(4500)
         page.goto("http://127.0.0.1:" + str(server.server_port))
         page.on("dialog", lambda d: d.accept())
-        page.locator("#jobs").click()
+        page.locator("#monitor").click()
+        page.get_by_text("负载正常", exact=False).wait_for()
+        if output := os.getenv("MONITOR_SCREENSHOT"):
+            page.screenshot(path=output, full_page=True)
+        page.get_by_text("创建采集").click()
         page.locator("#upload").set_input_files(
             dict(
                 name="demo.jsonl",
@@ -33,8 +38,9 @@ try:
         page.locator("#send").click()
         page.get_by_text("全部采集").wait_for(timeout=18000)
         assert case.received == ["two", "three"]
+        assert "已发送 2" in page.locator("#dataset").inner_text()
         if output := os.getenv("SCREENSHOT"):
-            page.screenshot(path=output)
+            page.screenshot(path=output, full_page=True)
         page.locator("#samples").click()
         page.locator("#rows tr strong").first.wait_for()
         assert page.locator("#rows tr").count() == 2

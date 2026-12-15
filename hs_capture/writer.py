@@ -4,6 +4,7 @@ import atexit
 import json
 import logging
 import queue
+import re
 import tempfile
 import threading
 import uuid
@@ -15,6 +16,11 @@ from safetensors.torch import save_file
 from .config import CaptureConfig
 
 log = logging.getLogger(__name__)
+MARKED = re.compile(r"(?:chatcmpl-)?hs_[0-9a-f]{32}(?:-[a-zA-Z0-9_-]+)?")
+
+
+def marked(rid):
+    return isinstance(rid, str) and MARKED.fullmatch(rid) is not None
 
 
 class BatchWriter:
@@ -63,7 +69,7 @@ class BatchWriter:
             return True
 
     def submit(self, ids, states, n, tokens, positions, starts, rejected, lengths, rows=None):
-        if not ids:
+        if not ids or (self.config.marked_only and not any(map(marked, ids))):
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):
@@ -138,9 +144,16 @@ class BatchWriter:
             raise ValueError("Invalid batch layout")
         offsets = [0]
         keep = []
-        for a, b, r in zip(ends, ends[1:], rejected.tolist()):
+        selected_ids = []
+        selected_lengths = []
+        for rid, length, a, b, r in zip(ids, lengths, ends, ends[1:], rejected.tolist()):
             if not 0 <= r <= b - a:
                 raise ValueError("Invalid rejected token count")
+            if self.config.marked_only and not marked(rid):
+                keep.append((a, b))
+                continue
+            selected_ids.append(rid)
+            selected_lengths.append(length)
             if r:
                 keep.append((b - r, b))
             offsets.append(offsets[-1] + b - a - r)
@@ -163,10 +176,10 @@ class BatchWriter:
             positions=pos[idx].long().contiguous(),
             computed_mask=mask[idx],
             offsets=torch.tensor(offsets),
-            prefill_lengths=torch.tensor(lengths),
+            prefill_lengths=torch.tensor(selected_lengths),
             layer_ids=torch.tensor(self.layers),
         )
-        meta = dict(self.meta, request_ids=json.dumps(ids), step=str(step))
+        meta = dict(self.meta, request_ids=json.dumps(selected_ids), step=str(step))
         with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as f:
             tmp = Path(f.name)
         try:

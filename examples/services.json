@@ -3,7 +3,16 @@
     "url": "http://model-host:31015/xds/v1/chat/completions",
     "health": "/xds/v1/models/",
     "model": "DeepSeek-V4.1-Flash-1017",
-    "headers": {"model_endpoint": "DeepSeek-V4.1-Flash-1017"},
-    "max_tokens": 512
+    "headers": {
+      "model_endpoint": "DeepSeek-V4.1-Flash-1017"
+    },
+    "max_tokens": 512,
+    "metrics": "/metrics",
+    "metrics_format": "prometheus_text",
+    "limits": {
+      "running": 8,
+      "waiting": 1,
+      "kv_pct": 75
+    }
   }
 }

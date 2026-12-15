@@ -31,6 +31,16 @@ class SenderTests(unittest.TestCase):
         def health():
             return [dict(model_endpoint="example", status="ACTIVE")]
 
+        self.load = dict(
+            running=1, waiting=0, kv_pct=21, gpu_pct=23, memory_pct=36, ttft_ms=175, tpot_ms=14
+        )
+        self.headers = []
+        self.payloads = []
+
+        @mock.get("/load")
+        def metrics():
+            return {"model": "example", "timestamp": time.time(), **self.load}
+
         @mock.post("/chat")
         def completion():
             data = request.json
@@ -41,6 +51,8 @@ class SenderTests(unittest.TestCase):
             ):
                 return {}, 400
             value = data["messages"][-1]["content"]
+            self.headers.append(dict(request.headers))
+            self.payloads.append(data)
             self.received.append(value)
             self.gate.wait(4)
             if value == "error":
@@ -76,6 +88,7 @@ class SenderTests(unittest.TestCase):
                 model="example",
                 headers=dict(model_endpoint="example"),
                 health="/models/",
+                metrics="/load",
                 url=f"http://127.0.0.1:{server.server_port}/chat",
             )
         }
@@ -152,3 +165,45 @@ class SenderTests(unittest.TestCase):
         )
         job = self.wait_status("partial")
         self.assertEqual((job["succeeded"], job["failed"], job["captured"]), (1, 1, 0))
+
+    def test_auto_pause_and_resume(self):
+        self.load["waiting"] = 1
+        data = self.job() | {"title": "load test", "max_tokens": 12}
+        with patch("console.backend.sender.monitor.POLL_SECONDS", 0.05):
+            key = self.client.post("/api/jobs", json=data).json["id"]
+            for _ in range(100):
+                job = self.client.get("/api/jobs").json["jobs"][0]
+                if job["hold"]:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(job["hold"])
+            self.assertEqual(self.received, [])
+            self.assertEqual(self.client.post("/api/services/reload", json={}).status_code, 409)
+            self.client.post(f"/api/jobs/{key}/pause", json={})
+            self.load["waiting"] = 0
+            time.sleep(0.3)
+            self.assertEqual(self.received, [])
+            self.client.post(f"/api/jobs/{key}/resume", json={})
+            self.wait_status("done")
+            self.assertEqual(self.received, ["two", "three"])
+            self.assertEqual(self.payloads[0]["max_tokens"], 12)
+            self.assertEqual(self.headers[0]["X-Hidden-States-Capture"], "true")
+            self.assertRegex(self.headers[0]["X-Request-Id"], r"^hs_[0-9a-f]{32}$")
+            self.assertEqual(self.client.get("/api/inputs").json[0]["sent"], 2)
+
+    def test_load_spike_blocks_following_request(self):
+        data = self.job() | {"rate": 1}
+        with patch("console.backend.sender.monitor.POLL_SECONDS", 0.1):
+            self.client.post("/api/jobs", json=data)
+            for _ in range(100):
+                if self.received:
+                    break
+                time.sleep(0.02)
+            self.load["waiting"] = 1
+            time.sleep(1.25)
+            job = self.client.get("/api/jobs").json["jobs"][0]
+            self.assertEqual(self.received, ["two"])
+            self.assertTrue(job["hold"])
+            self.load["waiting"] = 0
+            self.wait_status("done")
+            self.assertEqual(self.received, ["two", "three"])

@@ -15,6 +15,12 @@ flowchart LR
     Review --> Manifest["训练数据清单"]
 ```
 
+## 复用业务方的在线模型
+
+先确认业务方开放了推理和只读指标接口，采集镜像已启用非阻塞写入，并约定了请求标识的透传方式。Web 平台只管理自己的请求和数据，不接管业务服务。
+
+在「服务监测」查看排队、运行请求、KV Cache、GPU、显存以及延迟。负载上升时降低发送速率和并发，达到阈值或监测异常时暂停。已有配置升级后需要补充 `metrics` 才能继续发送。详见[负载保护和按请求采集](docs/monitoring.md)。
+
 ## 启动 Web 前端
 
 在 **Web 主机** 上操作。一个 Python 进程同时提供静态页面和 API。运行控制台无需安装 Node.js、npm、vLLM 或 CUDA，也无需在模型节点安装前端依赖。
@@ -38,6 +44,7 @@ uv pip check
 |---|---|
 | Flask、Waitress | 提供 Web 页面和 HTTP API |
 | NumPy、safetensors | 读取样本、校验张量、计算各层 RMS |
+| prometheus-client | 解析模型服务公开的只读指标 |
 | tokenizers | 从 Token ID 还原对话文本 |
 | PyTorch（CPU 版） | 将共享存储中的分片拼接为请求级样本 |
 | SQLite（Python 标准库） | 保存原始输入、任务、审核记录和训练清单 |
@@ -60,13 +67,13 @@ ssh -N -L 8765:127.0.0.1:8765 user@web-host
 
 ### 3. 接入模型服务和共享存储
 
-先按[模型部署说明](docs/capture.md)开启采集。Web 主机需要能访问模型 HTTP 服务、读取共享目录下的 `spool/` 并写入 `verified/`。在仓库根目录首次配置时，复制[服务示例](examples/services.json)。
+由服务所有者按[模型部署说明](docs/capture.md)开启采集。Web 主机需要能访问模型 HTTP 服务、读取共享目录下的 `spool/` 并写入 `verified/`。在仓库根目录首次配置时，复制[服务示例](examples/services.json)。
 
 ```bash
 cp examples/services.json services.local.json
 ```
 
-编辑 `services.local.json`，将 `model-host` 和端口替换为实际模型服务地址，核对 `model`、`headers.model_endpoint` 和 `health`。每个模型服务使用独立条目。本地配置已加入 Git 忽略规则。
+编辑 `services.local.json`，将 `model-host` 和端口替换为实际模型服务地址，核对 `model`、`headers.model_endpoint` 、`health` 和 `metrics`。示例中的 `/metrics` 需要替换为实际只读指标路径。每个模型服务使用独立条目。本地配置已加入 Git 忽略规则。
 
 停止预览进程后，在同一终端设置环境变量并启动。将示例路径替换为 Web 主机上的实际挂载路径，`HS_ROOT` 指向 `spool/` 和 `verified/` 的父目录。
 
@@ -89,7 +96,7 @@ export HS_ROOT=/path/to/hidden-states
 curl --noproxy '*' -fsS http://127.0.0.1:8765/api/jobs
 ```
 
-返回 JSON 中的 `nodes` 是模型服务列表。空列表时检查 `HS_SERVICES`，出现 `offline` 时核对服务地址、健康检查路径和模型名。`idle` 表示入口可发送请求，不能据此判断 GPU 空闲。
+返回 JSON 中的 `nodes` 是模型服务列表。空列表时检查 `HS_SERVICES`，出现 `offline` 时核对服务地址、健康检查路径和模型名。出现 `unknown` 时检查指标路径、字段和时间戳。`idle` 表示按当前采样可发送请求，不能据此判断 GPU 空闲。
 
 ### 4. 发起采集
 

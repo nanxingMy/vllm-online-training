@@ -21,7 +21,8 @@
         >Hidden States
       </div>
       <nav>
-        <button id="samples" class="active">样本库</button
+        <button id="monitor">服务监测</button
+        ><button id="samples" class="active">样本库</button
         ><button id="datasets">数据集</button
         ><button id="jobs">推理采集</button>
       </nav>
@@ -30,6 +31,16 @@
       ><button id="refresh" title="刷新数据">↻ 刷新</button>
     </header>
     <main>
+      <section id="overview" hidden>
+        <div class="row">
+          <h1>服务监测</h1>
+          <div class="spacer"></div>
+          <button id="reload">重新加载服务配置</button>
+        </div>
+        <p>只读监测 · 页面每 5 秒刷新。统计包含已完成和已停止的任务。</p>
+        <div id="summaryCards"></div>
+        <div id="services"></div>
+      </section>
       <section id="library">
         <div class="row">
           <div>
@@ -95,8 +106,7 @@
         <h1>推理采集</h1>
         <p>
           请求由 Web
-          服务发送。可发送表示模型服务在线且本控制台没有占用该入口，不代表 GPU
-          空闲。
+          服务发送。负载高、指标失效或服务离线时自动暂停，恢复后继续。在途请求会继续执行。
         </p>
         <form id="dispatch">
           <article>
@@ -108,6 +118,22 @@
           </article>
           <article>
             <h2>数据分段</h2>
+            <div class="bounds">
+              <label
+                >任务名称<input
+                  id="title"
+                  placeholder="默认使用文件名"
+                  maxlength="80"
+              /></label>
+              <label
+                >最大生成 Token<input
+                  type="number"
+                  min="1"
+                  value="512"
+                  id="tokens"
+                  required
+              /></label>
+            </div>
             <label>原始推理数据集<select id="dataset" required></select></label>
             <div class="bounds">
               <label
@@ -128,7 +154,7 @@
                   required
               /></label>
               <label
-                >每秒请求上限（0 不限）<input
+                >每秒请求上限（0 跟随策略）<input
                   id="rate"
                   type="number"
                   min="0"

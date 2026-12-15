@@ -31,7 +31,15 @@ def register_inputs(app, connect):
     def inputs():
         with connect() as conn:
             return jsonify(
-                [dict(r) for r in conn.execute("SELECT * FROM inputs ORDER BY rowid DESC")]
+                [
+                    dict(r)
+                    for r in conn.execute(
+                        """SELECT inputs.*,coalesce(used,0) AS sent FROM inputs LEFT JOIN
+                        (SELECT dataset,count(DISTINCT seq) AS used
+                         FROM runs JOIN results ON runs.id=results.job GROUP BY dataset)
+                        ON inputs.id=dataset ORDER BY inputs.rowid DESC"""
+                    )
+                ]
             )
 
     @app.post("/api/inputs")

@@ -4,3 +4,4 @@ numpy>=1.26,<3
 safetensors>=0.5,<1
 tokenizers>=0.21,<1
 torch>=2.6,<3
+prometheus-client>=0.20,<1

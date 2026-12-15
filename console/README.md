@@ -70,7 +70,7 @@ for item in manifest["samples"]:
 
 选择服务和从 1 开始的非空行序号，两端均包含。并发数 1–32，每秒请求上限 0–100，0 表示不限速。暂停或停止只影响后续发送，在途请求仍会完成。停止后继续处理已收到的响应。原始输入和任务结果保存在本地 SQLite，默认不自动清理。
 
-服务列表来自 [配置示例](../examples/services.json)。每个入口的 url 是完整聊天接口地址，health 是同一主机的模型列表路径。支持 XDS 列表以及 OpenAI 兼容的 data 数组。服务可发送表示模型在线且本控制台没有占用该入口，无法判断 GPU 是否空闲。普通兼容服务可以省略 headers，使用 `/v1/models` 和 `/v1/chat/completions`。如需 Bearer 鉴权，用 token_env 指定环境变量名。更改配置后重启控制台。
+服务列表来自 [配置示例](../examples/services.json)。每个入口的 url 是完整聊天接口地址，health 是同一主机的模型列表路径。支持 XDS 列表以及 OpenAI 兼容的 data 数组。模型在线且指标允许发送时，未被本控制台占用的入口才可选择。详细策略见[负载保护](../docs/monitoring.md)。普通兼容服务可以省略 headers，使用 `/v1/models` 和 `/v1/chat/completions`。如需 Bearer 鉴权，用 token_env 指定环境变量名。无活动任务时，可在「服务监测」中点击「重新加载服务配置」。
 
 单进程部署。Web 服务直接发送非流式 HTTP POST，不执行 SSH 命令。重启后未结束的任务标记为中断，不自动重发。不同入口可同时分配不同分段，允许重叠。每个入口一次只接受一个任务。
 
@@ -78,9 +78,10 @@ for item in manifest["samples"]:
 
 | 接口 | 功能 |
 |---|---|
+| POST /api/services/reload | 重新读取 Web 主机的 HS_SERVICES 文件 |
 | POST /api/inputs | multipart 字段 file 导入 JSONL |
 | GET /api/inputs | 原始输入列表 |
-| POST /api/jobs | 使用 node、dataset、first、last、parallel 和 rate 创建任务 |
+| POST /api/jobs | 使用 node、dataset、first、last、parallel 和 rate 创建任务，可选 title 和 max_tokens |
 | GET /api/jobs | 模型服务和最近 100 条任务 |
 | POST /api/jobs/{id}/{action} | JSON 空对象，action 为 pause、resume 或 stop |
 | GET /api/jobs/{id}/results | 按输入序号返回响应 ID、总 token 数与采集标志 |

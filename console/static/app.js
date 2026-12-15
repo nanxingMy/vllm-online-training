@@ -1,3 +1,4 @@
+import { dashboard } from "./monitor.js";
 import { scheduler } from "./scheduler.js";
 import { $, colors } from "./ui.js";
 import { api } from "./api.js";
@@ -219,14 +220,16 @@ $("newset").onsubmit = async (e) => {
   await refresh("datasets");
   notify("清单已生成");
 };
-async function refresh(target = view) {
+async function refresh(target = view, service) {
   view = target;
   $("library").hidden = view !== "samples";
   $("sets").hidden = view !== "datasets";
+  $("overview").hidden = view !== "monitor";
   $("scheduler").hidden = view !== "jobs";
-  for (const tab of ["samples", "datasets", "jobs"])
+  for (const tab of ["samples", "datasets", "jobs", "monitor"])
     $(tab).classList.toggle("active", view === tab);
-  if (view === "jobs") return scheduler();
+  if (view === "jobs") return scheduler(undefined, service);
+  if (view === "monitor") return dashboard((name) => refresh("jobs", name));
   if (view === "samples") {
     const data = await api("samples");
     items = data.items;
@@ -281,6 +284,7 @@ $("list").onclick = async (e) => {
     notify("已复制清单接口地址");
   }
 };
+$("monitor").onclick = () => refresh("monitor");
 $("jobs").onclick = () => refresh("jobs");
 $("samples").onclick = () => refresh("samples");
 $("datasets").onclick = () => refresh("datasets");
