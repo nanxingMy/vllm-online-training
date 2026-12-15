@@ -11,6 +11,14 @@
 | [raycluster-cluster.yaml.patch](xds-cluster/templates/raycluster-cluster.yaml.patch) | 仅在缺少共享挂载且使用默认 TE 挂载时应用到 Chart 副本 |
 | [隔离测试](tests/hs_capture/test_capture_isolation.py) | 放入测试目录，运行镜像无需携带 |
 
+## 单独提取 XDS 文件
+
+在 vllm-online-training 仓库根目录执行以下命令，导出的目录包含采集源码、补丁、配置、测试和本说明。无需复制 Web 服务或训练工具。
+
+```bash
+git archive --format=tar.gz --prefix=xds/ -o xds-integration.tar.gz HEAD:xds
+```
+
 ## 1. 合入推理代码
 
 在本目录执行，先设置 VLLM_SRC 指向实际用于构建 wheel 的 vLLM 工作树。补丁对应已核对的 XDS DeepSeek 镜像。版本不同需重新核对辅助层接口、层号、分片和投机解码返回值。
@@ -28,7 +36,7 @@ python3 -m unittest discover -s tests/hs_capture
 
 ## 2. 配置业务实例
 
-在 card 模式下，将以下条目合并到 `workerGroups.taskExecutorGroup-card.containerEnv`，保留已有项。Helm 会整体替换列表，不能直接用片段覆盖。检查 Prefill 和 Decode 的 containerEnvOverrides。
+[启用示例](xds-cluster/values.enabled.example.yaml) 保留了现场的 keepalive 配置。在 card 模式下，将以下条目合并到 `workerGroups.taskExecutorGroup-card.containerEnv`，保留已有项。Helm 会整体替换列表，不能直接用片段覆盖。检查 Prefill 和 Decode 的 containerEnvOverrides。
 
 ```yaml
 - name: VLLM_HS_DIR

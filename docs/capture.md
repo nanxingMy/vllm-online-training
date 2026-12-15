@@ -107,7 +107,7 @@ flowchart TD
 
 核对的基础镜像为 `master_bnt3_deepseek.20261207180827.BNT3.x86_64`，原始入口为 `vllm serve`，用户为 `service`。Dockerfile 和 containerd 两种构建路径都在采集镜像中声明空值 `VLLM_HS_DIR` 和 `VLLM_HS_LAYERS`。输出目录为空时关闭采集，层号为空时沿用默认选层。镜像不包含具体模型的输出路径。
 
-XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../examples/xds-hs.values.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
+XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../xds/xds-cluster/values.enabled.example.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
 
 **Helm 会整体替换数组。** 示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
 
