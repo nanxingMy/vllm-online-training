@@ -8,7 +8,7 @@ from pathlib import Path
 
 def patches(cluster, groups, container, image, root, layers):
     """Require an exact match and guard against concurrent template changes."""
-    if not root.is_absolute() or root == Path("/") or not groups or not image.strip():
+    if not root.is_absolute() or root == root.parent or not groups or not image.strip():
         raise ValueError("Specify worker groups, an image and an absolute data directory")
     missing = set(groups)
     ops, undo = [], []

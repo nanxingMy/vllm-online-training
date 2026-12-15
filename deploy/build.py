@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 base = "swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric/xds:master_bnt3_deepseek.20261207180827.BNT3.x86_64"
 digest = "sha256:a7c04d5318c3ca6d3205d89002d6624490d24ed0e247550c6267f50b3b959aa6"
 ctr = ["ctr", "-n", "k8s.io"]
-prefix = "/usr/local/lib/python3.12/dist-packages/"
 runner = "vllm/v1/worker/gpu/model_runner.py"
 
 
@@ -52,19 +51,33 @@ def main():
     cfg = get(manifest["config"]["digest"])
     declare_capture_env(cfg)
     out = Path("model_runner.patched")
-    out.write_bytes(
-        subprocess.check_output(
-            ctr + ["run", "--rm", base, "hs-read-" + uuid.uuid4().hex, "cat", prefix + runner]
-        )
+    probe = """
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+
+root = Path(find_spec("vllm").origin).parent.parent
+print(root, flush=True)
+sys.stdout.buffer.write((root / sys.argv[1]).read_bytes())
+"""
+    response = subprocess.check_output(
+        ctr
+        + ["run", "--rm", base, "hs-read-" + uuid.uuid4().hex, "python3", "-B", "-c", probe, runner]
     )
+    location, _, source = response.partition(b"\n")
+    root = Path(location.decode())
+    if not root.is_absolute() or ".." in root.parts or not source:
+        raise ValueError("Invalid vLLM package location")
+    prefix = root.relative_to(root.anchor)
+    out.write_bytes(source)
     subprocess.run(["python3", str(ROOT / "deploy/patch.py"), str(out)], check=True)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as layer:
-        add(layer, (prefix + runner).lstrip("/"), out.read_bytes())
+        add(layer, (prefix / runner).as_posix(), out.read_bytes())
         for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
             add(
                 layer,
-                (prefix + "hs_capture/" + module).lstrip("/"),
+                (prefix / "hs_capture" / module).as_posix(),
                 (ROOT / "xds" / "hs_capture" / module).read_bytes(),
             )
     out.unlink()

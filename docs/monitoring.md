@@ -9,7 +9,7 @@
 
 ## 指标接入
 
-每个服务单独配置 `metrics`。可以使用同一主机的绝对路径或独立对象，例如 `{"url":"https://monitor.example.org/load","token_env":"MONITOR_TOKEN"}`。独立对象不继承推理服务的认证信息。读取方式均为 HTTP GET。
+每个服务单独配置 `metrics`。可以使用同一主机上以斜杠开头的 HTTP 路由或独立对象，例如 `{"url":"https://monitor.example.org/load","token_env":"MONITOR_TOKEN"}`。独立对象不继承推理服务的认证信息。读取方式均为 HTTP GET。
 
 - `metrics_format` 为 `prometheus_text` 时，直接读取实时暴露的指标。默认识别 `vllm:num_requests_running`、`vllm:num_requests_waiting`、`vllm:kv_cache_usage_perc` 或 `vllm:gpu_cache_usage_perc`（0–1 比例），以及 `DCGM_FI_DEV_GPU_UTIL`。各指标对匹配的序列取最大值。若无采样时间，则以读取时间为准。只用于专属实时端点，不应对接可能返回历史数据的缓存。
 - 可通过 `gauges` 指定自定义即时指标名称，如 `{"ttft_ms":"business_ttft_p95_ms","tpot_ms":"business_tpot_p95_ms","memory_pct":"business_memory_percent"}`。自定义值使用下表单位。直方图需要监测端先聚合。

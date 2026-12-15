@@ -26,14 +26,22 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(cfg["config"]["Entrypoint"], ["vllm", "serve"])
         with patch.dict(os.environ, {"VLLM_HS_LAYERS": ""}, clear=True):
-            self.assertEqual(CaptureConfig.from_env(Path("/data"), 40).layers, (8, 16, 26))
+            self.assertEqual(CaptureConfig.from_env(Path.cwd() / "data", 40).layers, (8, 16, 26))
             os.environ["VLLM_HS_LAYERS"] = "36,37,38,last"
-            self.assertEqual(CaptureConfig.from_env(Path("/data"), 40).layers, (36, 37, 38, 40))
+            self.assertEqual(
+                CaptureConfig.from_env(Path.cwd() / "data", 40).layers, (36, 37, 38, 40)
+            )
+
+    def test_relative_directory(self):
+        cfg = CaptureConfig.from_env(Path("data"), 40)
+        self.assertEqual(cfg.root, Path.cwd() / "data")
+        with self.assertRaises(ValueError):
+            CaptureConfig.from_env(Path("${VLLM_HS_DIR}"), 40)
 
     def test_limits(self):
         for kwargs in [dict(batches=0), dict(max_bytes=-1), dict(overflow="unknown")]:
             with self.assertRaises(ValueError):
-                CaptureConfig(Path("/data"), (1,), **kwargs)
+                CaptureConfig(Path("data"), (1,), **kwargs)
 
     def test_patch(self):
         group = dict(
@@ -42,7 +50,7 @@ class ConfigurationTests(unittest.TestCase):
             template=dict(spec=dict(containers=[dict(name="engine", image="old")])),
         )
         obj = dict(metadata=dict(resourceVersion="1"), spec=dict(workerGroupSpecs=[group]))
-        args = (obj, ["worker"], "engine", "new", Path("/data"), "last")
+        args = (obj, ["worker"], "engine", "new", Path.cwd() / "data", "last")
         ops, undo = patches(*args)
         self.assertEqual(ops[-1]["value"], "new")
         self.assertEqual(undo[-1]["value"], "old")

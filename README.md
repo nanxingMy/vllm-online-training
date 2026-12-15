@@ -29,12 +29,12 @@ flowchart LR
 
 ```yaml
 - name: VLLM_HS_DIR
-  value: "/mnt/mtp/sfs/n30008093/hidden-states"
+  value: "${VLLM_HS_DIR}"
 - name: VLLM_HS_LAYERS
   value: "36,37,38,last"
 ```
 
-输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [Helm 配置与 SFS 挂载](docs/capture.md#3-启用采集)。两个字段仅控制输出和选层，共享业务的按请求筛选仍需按[隔离说明](docs/monitoring.md#按请求标记)启用。
+Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录替换占位符。输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [Helm 配置与 SFS 挂载](docs/capture.md#3-启用采集)。两个字段仅控制输出和选层，共享业务的按请求筛选仍需按[隔离说明](docs/monitoring.md#按请求标记)启用。
 
 ## 启动 Web 前端
 
@@ -93,15 +93,15 @@ cp examples/services.json services.local.json
 停止预览进程后，在同一终端设置环境变量并启动。将示例路径替换为 Web 主机上的实际挂载路径，`HS_ROOT` 指向 `spool/` 和 `verified/` 的父目录。
 
 ```bash
-export HS_SERVICES="$PWD/services.local.json"
-export HS_ROOT=/path/to/hidden-states
+export HS_SERVICES="./services.local.json"
+export HS_ROOT=./hidden-states
 .venv/bin/python console/app.py
 ```
 
 | 可选变量 | 默认值或用途 |
 |---|---|
 | `HS_PORT` | HTTP 端口，默认 `8765` |
-| `HS_STATE` | 本地可写目录，默认 `~/.local/share/hs-console`。未设置 `HS_ROOT` 时读取该目录下的 `hidden-states/` |
+| `HS_STATE` | 本地可写目录，默认 用户主目录下的 `.local/share/hs-console`。未设置 `HS_ROOT` 时读取该目录下的 `hidden-states/` |
 | `HS_MODEL`、`HS_TOKENIZER` | 单模型文本预览使用的模型标识和本地 `tokenizer.json` 路径。未配置时仍可查看张量 |
 | `HS_PROFILES` | [多模型解码配置](console/README.md#多模型配置)文件路径，优先于单模型配置 |
 

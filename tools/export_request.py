@@ -19,4 +19,4 @@ if __name__ == "__main__":
     out.mkdir(exist_ok=True)
     dest = out / (req + ".safetensors")
     assemble(args.root / "spool", [], args.total_tokens - 1, dest, response_id=req)
-    print(dest)
+    print(dest.relative_to(args.root))

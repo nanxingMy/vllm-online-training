@@ -18,7 +18,7 @@ class ConsoleTests(unittest.TestCase):
         self.files.mkdir()
         self.client = create_app(root=self.root, state=self.root, profiles={}).test_client()
 
-    def sample(self, key, source="/first/model", layers=(1,), value=1):
+    def sample(self, key, source="first/model", layers=(1,), value=1):
         shape = (3, len(layers), 7)
         save_file(
             dict(
@@ -63,9 +63,20 @@ class ConsoleTests(unittest.TestCase):
         detail = self.client.get("/api/samples/ok").json
         self.assertGreater(detail["rms"][0][-1], 0)
 
+    def test_portable_sample_references(self):
+        self.sample("local", str(self.root / "model" / "v1"))
+        index = self.index()
+        self.assertEqual(index["root"], ".")
+        self.assertEqual(index["items"][0]["model"], "model")
+        doc = self.create(self.approve()).json
+        self.assertEqual(doc["path_base"], "HS_ROOT")
+        self.assertEqual(doc["samples"][0]["path"], "verified/local.safetensors")
+        self.assertNotIn(str(self.root), str(index))
+        self.assertNotIn(str(self.root), str(doc))
+
     def test_incompatible_sources(self):
         self.sample("a")
-        self.sample("b", "/second/model")
+        self.sample("b", "second/model")
         self.assertEqual(self.create(self.approve()).status_code, 422)
 
     def test_manifest_and_replacement(self):

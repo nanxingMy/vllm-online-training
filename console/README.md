@@ -4,7 +4,7 @@
 
 - 样本库只读访问 HS_ROOT/verified 中的 xds-hs-assembled-1 文件。刷新时校验位置、维度、有效掩码、非零向量和有限值。BF16、F16 和 F32 均按实际精度读取。首轮读取需要扫描所有文件，面向小批量样本管理。
 - 文本从 token_ids 解码。单模型模式显式设置 HS_MODEL，沿用 DeepSeek 对话模板，显示最后一轮输入和可见回答。没有匹配的分词器时只展示张量信息。RMS 是每个位置每层隐藏向量的均方根。小图只取最后一层的前 256 个位置，详情页可逐位置检查。
-- 点击一条样本，填写备注，选择已通过并保存。勾选通过的同模型、同规格样本创建数据集。排除样本不会删除 SFS 文件。审核和清单写入 HS_STATE/console.db，默认目录 ~/.local/share/hs-console。当前仅单机使用，没有账号系统。
+- 点击一条样本，填写备注，选择已通过并保存。勾选通过的同模型、同规格样本创建数据集。排除样本不会删除 SFS 文件。审核和清单写入 HS_STATE/console.db，默认目录 用户主目录下的 .local/share/hs-console。当前仅单机使用，没有账号系统。
 - 数据集清单保存当时选定的样本引用，不冻结 SFS 实体文件。后续审核变更不改写已有版本。训练侧需挂载同一 SFS 并核对 SHA-256，文件缺失或变化时不要使用。
 
 ## 多模型配置
@@ -13,14 +13,14 @@
 
 ```json
 {
-  "/models/example/v1": {
-    "tokenizer": "/models/example/v1/tokenizer.json",
+  "models/example/v1": {
+    "tokenizer": "models/example/v1/tokenizer.json",
     "user": "<user>",
     "assistant": "<assistant>",
     "end": "<end>"
   },
   "another-model": {
-    "tokenizer": "/models/another/tokenizer.json",
+    "tokenizer": "models/another/tokenizer.json",
     "user": "[Q]",
     "assistant": "[A]",
     "end": "[END]",
@@ -41,17 +41,18 @@
 | GET /api/datasets | 已创建的清单列表 |
 | GET /api/datasets/{id}/manifest | 指定版本的 hs-manifest-1 JSON 文件 |
 
-每份清单包含 id、name、created、schema 和 samples。每条样本包含 id、path、sha256、model、model_source、architecture、shape、layers、dtype 和 size。训练侧读取示例：
+每份清单包含 id、name、created、schema 和 samples。每条样本包含 id、path、sha256、model、model_source、architecture、shape、layers、dtype 和 size。新清单的 `path_base` 为 `HS_ROOT`，样本路径相对于训练侧挂载目录。模型标识中的本地目录以摘要代替，同名模型按来源区分。历史清单保持原内容。训练侧读取示例如下。
 
 ```python
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 manifest = json.loads(Path(sys.argv[1]).read_text())
 for item in manifest["samples"]:
-    path = Path(item["path"])
+    path = Path(os.environ["HS_ROOT"]) / item["path"]
     with path.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != item["sha256"]:
             raise ValueError(f"样本已变化 {path}")

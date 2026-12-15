@@ -90,7 +90,7 @@ def create_app(*, root=None, state=None, profiles=None):
         return jsonify(
             items=sorted(items, key=lambda s: -s["mtime"]),
             errors=errors,
-            root=str(ROOT),
+            root=".",
             available=(ROOT / "verified").is_dir(),
         )
 
@@ -183,6 +183,7 @@ def create_app(*, root=None, state=None, profiles=None):
                 name=name,
                 created=datetime.now(UTC).isoformat(),
                 schema="hs-manifest-1",
+                path_base="HS_ROOT",
                 samples=files,
             )
             conn.execute(

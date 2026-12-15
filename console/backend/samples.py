@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 
+from hs_capture.config import model_identifier
+
 from .decoders import decode
 
 
@@ -46,7 +48,10 @@ def inspect_file(p, stamp, profiles, detail=False):
         if re.fullmatch(r"v[0-9]+", Path(m["model"]).name) and Path(m["model"]).parent.name
         else Path(m["model"]).name
     )
-    prompt, reply = decode(tokens, profiles.get(m["model"], profiles.get(model)))
+    source = model_identifier(m["model"])
+    prompt, reply = decode(
+        tokens, profiles.get(source, profiles.get(m["model"], profiles.get(model)))
+    )
     with p.open("rb") as fp:
         length = struct.unpack("<Q", fp.read(8))[0]
         start, end = json.loads(fp.read(length))["hidden_states"]["data_offsets"]
@@ -68,10 +73,10 @@ def inspect_file(p, stamp, profiles, detail=False):
         raise ValueError("样本已变更，请刷新")
     return dict(
         id=p.stem,
-        path=str(p),
+        path=p.relative_to(p.parent.parent).as_posix(),
         sha256=digest,
         model=model,
-        model_source=m["model"],
+        model_source=source,
         architecture=m["architecture"],
         shape=[n, layer_count, h],
         layers=layers,

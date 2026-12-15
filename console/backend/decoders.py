@@ -9,6 +9,8 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
+from hs_capture.config import model_identifier
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -44,10 +46,10 @@ def tokenizer(path: str):
 def profiles_from_env(state: Path) -> dict[str, Profile]:
     if path := os.getenv("HS_PROFILES"):
         profiles = json.loads(Path(path).read_text(encoding="utf-8"))
-        return {model: Profile(**values) for model, values in profiles.items()}
+        return {model_identifier(model): Profile(**values) for model, values in profiles.items()}
     if model := os.getenv("HS_MODEL"):
         return {
-            model: Profile(
+            model_identifier(model): Profile(
                 str(os.getenv("HS_TOKENIZER", state / "tokenizer.json")),
                 "<｜User｜>",
                 "<｜Assistant｜>",

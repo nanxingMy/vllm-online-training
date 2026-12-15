@@ -95,7 +95,7 @@ flowchart TD
 | [test_capture.py](../tests/image/test_capture.py) | 模拟层选取、TP 去重、拒绝 token、多请求拆分、重放掩码、缺失与重复位置测试 |
 | [ray.py](../deploy/ray.py) | 仅对零副本 Ray 工作组生成部署与回滚补丁，执行服务端 dry-run。运行 python3 deploy/ray.py --help 查看参数 |
 
-容器内 Python 包根目录为 `/usr/local/lib/python3.12/dist-packages/`。关键路径相对于该目录如下。
+构建时由容器内 Python 解释器定位 vLLM 所在的包目录。关键路径相对于该目录如下。
 
 - `hs_capture/xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
@@ -109,31 +109,31 @@ flowchart TD
 
 XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../xds/xds-cluster/values.enabled.example.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
 
-**Helm 会整体替换数组。** 示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
+**Helm 会整体替换数组。** 先将 `${VLLM_HS_DIR}` 替换为实际目录，Helm 不负责展开变量。示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
 
-如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，仅允许 `/mnt/mtp/sfs/` 下的规范子目录。已有自定义挂载时请使用原存储方案。
+如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，在部署环境中设置 `HS_SFS_ROOT`，仅允许部署方指定的 `hsSfsRoot` 下的规范子目录。已有自定义挂载时请使用原存储方案。
 
 ```bash
 # 在仓库根目录执行，替换为业务方的 Chart 副本和已合并的 values 路径
-CHART=/path/to/xds-cluster-copy
-VALUES=/path/to/merged-values.yaml
+CHART=./xds-cluster-copy
+VALUES=./merged-values.yaml
 # 仅在缺少 SFS 挂载时执行以下两行
 patch --dry-run -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
 patch -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
-# 离线渲染，不提交集群
-helm template xds-cluster "$CHART" -f "$VALUES" --show-only templates/raycluster-cluster.yaml
+# 应用挂载补丁后离线渲染，不提交集群。已有挂载时省略 --set-string 参数
+helm template xds-cluster "$CHART" -f "$VALUES" --set-string hsSfsRoot="${HS_SFS_ROOT:?}" --show-only templates/raycluster-cluster.yaml
 ```
 
 ### 已渲染的 Pod 模板示例
 
-在已有工作组的 Pod 模板中合并以下字段。保留原容器参数、环境变量和挂载。35 节点已将 SFS 挂载到 `/mnt/mtp/sfs`，容器与宿主机使用相同目录。其他节点需要预先挂载同一存储并准备可写目录。
+在已有工作组的 Pod 模板中合并以下字段。保留原容器参数、环境变量和挂载。示例中的变量由部署方在提交前替换，容器与宿主机使用相同目录。其他节点需要预先挂载同一存储并准备可写目录。
 
 ```yaml
 # spec.workerGroupSpecs[*].template.spec 中的相关字段
 volumes:
   - name: hs-sfs
     hostPath:
-      path: /mnt/mtp/sfs/n30008093/hidden-states
+      path: ${VLLM_HS_DIR}
       type: Directory
 containers:
   - name: ray-worker
@@ -141,17 +141,17 @@ containers:
     imagePullPolicy: IfNotPresent
     volumeMounts:
       - name: hs-sfs
-        mountPath: /mnt/mtp/sfs/n30008093/hidden-states
+        mountPath: ${VLLM_HS_DIR}
     env:
       - name: VLLM_HS_DIR
-        value: /mnt/mtp/sfs/n30008093/hidden-states
+        value: ${VLLM_HS_DIR}
       - name: VLLM_HS_LAYERS
         value: "36,37,38,last"
       - name: VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS
         value: "trtllm_batch_decode_mla,fp4_gemm,mxfp8_gemm,flashinfer::trtllm_fp4_block_scale_moe,trtllm_fp4_block_scale_moe"
 ```
 
-- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。设置可写绝对路径即可开启。各实例和 TP rank 的层配置应一致。
+- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。设置可写目录即可开启。相对目录以模型进程工作目录为基准。各实例和 TP rank 的层配置应一致。
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
 - **启动调优**　首次部署因 FlashInfer 调优耗时触发约 35 分钟的 XDS 初始化超时。这里列出 35 节点实际使用的跳过列表。它独立于采集开关，可能影响吞吐，尚未做性能对比。
 - **部署范围**　配置片段只描述已有 RayCluster 的 worker 模板。复制到新集群还需完成 XDS 资源登记、工作组副本设置和端口分配。当前本地镜像未推送到 SWR。
@@ -159,7 +159,7 @@ containers:
 ## 4. 文件与张量
 
 ```text
-/mnt/mtp/sfs/n30008093/hidden-states/
+${VLLM_HS_DIR}/
 ├── spool/<worker UUID>/<12 位 step>.safetensors   在线写入，每步一份，可含多个请求
 ├── verified/<response_id>.safetensors             按请求导出后生成
 └── warmup/<worker UUID>/...                       本次部署手工归档的预热文件
@@ -196,7 +196,7 @@ curl --noproxy '*' -sS http://192.168.31.35:31015/xds/v1/chat/completions \
 
 ```bash
 # 在挂载同一存储且已安装 torch、safetensors 的源码目录执行
-HS_DIR=/mnt/mtp/sfs/n30008093/hidden-states
+HS_DIR="${HS_ROOT:?}"
 RID=c2fe5e6952ba44e9bc8b57e0f232ba7e
 TOTAL=53
 python3 tools/export_request.py "$HS_DIR" "$RID" "$TOTAL"
@@ -224,7 +224,9 @@ flowchart LR
 from safetensors.torch import load_file
 from pathlib import Path
 
-root = Path("/mnt/mtp/sfs/n30008093/hidden-states")
+import os
+
+root = Path(os.environ["HS_ROOT"])
 data = load_file(root / "verified/c2fe5e6952ba44e9bc8b57e0f232ba7e.safetensors")
 print(data["hidden_states"].shape, data["hidden_states"].dtype)
 print(data["layer_ids"].tolist(), data["computed_mask"].all().item())
@@ -247,11 +249,13 @@ ctr -n k8s.io images import hs-delta.tar
 # 方式二：按源码构建并导入，实际标签见生成的 IMAGE 文件
 python3 deploy/build.py
 
-# 对新构建版本做 CPU 自测
+# 对新构建版本做 CPU 自测，容器内采用与宿主机相同的挂载位置
+HS_TEST_DIR=$(realpath tests/image)
+HS_TOOL_DIR=$(realpath tools)
 ctr -n k8s.io run --rm \
-  --mount "type=bind,src=$PWD/tests/image,dst=/opt/hs-tests,options=rbind:ro" \
-  --mount "type=bind,src=$PWD/tools,dst=/opt/hs-tools,options=rbind:ro" \
-  "$(cat IMAGE)" hs-test env PYTHONPATH=/opt/hs-tools python3 /opt/hs-tests/test_capture.py
+  --mount "type=bind,src=$HS_TEST_DIR,dst=$HS_TEST_DIR,options=rbind:ro" \
+  --mount "type=bind,src=$HS_TOOL_DIR,dst=$HS_TOOL_DIR,options=rbind:ro" \
+  "$(cat IMAGE)" hs-test env PYTHONPATH="$HS_TOOL_DIR" python3 "$HS_TEST_DIR/test_capture.py"
 ctr -n k8s.io images export xds-hs-full.tar "$(cat IMAGE)"
 ```
 
