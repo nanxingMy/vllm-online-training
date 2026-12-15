@@ -20,9 +20,15 @@ def patch(path: Path):
     before(
         "        time_after_load = time.perf_counter()",
         """
-            from xds_hs import configure
-            self._hs = configure(self)
-            self._hs_pending = None""",
+            import os
+            self._hs = self._hs_pending = None
+            if os.getenv("VLLM_HS_DIR"):
+                try:
+                    from hs_capture.xds_hs import configure
+                except ImportError:
+                    logger.exception("Hidden state capture unavailable")
+                else:
+                    self._hs = configure(self)""",
     )
     before(
         "            output_intermediate_tensors = None",

@@ -21,6 +21,21 @@ flowchart LR
 
 在「服务监测」查看排队、运行请求、KV Cache、GPU、显存以及延迟。负载上升时降低发送速率和并发，达到阈值或监测异常时暂停。已有配置升级后需要补充 `metrics` 才能继续发送。详见[负载保护和按请求采集](docs/monitoring.md)。
 
+## 模型侧启动配置
+
+合入 XDS 请先看 [文件清单、补丁和验收步骤](xds/README.md)。
+
+由模型服务方使用对应模型的采集镜像。镜像预声明两个空环境变量，默认关闭采集。XDS Helm 的 card 模式将下面两项追加到 `workerGroups.taskExecutorGroup-card.containerEnv`，Prefill 和 Decode 共用。保留列表中的其他项。
+
+```yaml
+- name: VLLM_HS_DIR
+  value: "/mnt/mtp/sfs/n30008093/hidden-states"
+- name: VLLM_HS_LAYERS
+  value: "36,37,38,last"
+```
+
+输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [Helm 配置与 SFS 挂载](docs/capture.md#3-启用采集)。两个字段仅控制输出和选层，共享业务的按请求筛选仍需按[隔离说明](docs/monitoring.md#按请求标记)启用。
+
 ## 启动 Web 前端
 
 在 **Web 主机** 上操作。一个 Python 进程同时提供静态页面和 API。运行控制台无需安装 Node.js、npm、vLLM 或 CUDA，也无需在模型节点安装前端依赖。
@@ -106,7 +121,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/jobs
 
 | 目录 | 职责 |
 |---|---|
-| [hs_capture/](hs_capture/) | 模型侧选层、vLLM 接入和异步写盘 |
+| [xds/](xds/README.md) | 模型侧选层、vLLM 接入和异步写盘 |
 | [console/backend/sender/](console/backend/sender/) | Web 主机导入输入、发送请求、统计结果并触发拼接 |
 | [console/backend/](console/backend/) | 样本校验、文本解码、审核与清单 API |
 | [console/static/](console/static/) | 页面、图表、推理采集和审核交互 |
@@ -117,7 +132,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/jobs
 
 ## 旧命令迁移
 
-从仓库根目录运行 `python3 deploy/build.py`、`python3 deploy/ray.py --help` 和 `python3 tools/export_request.py --help`。Dockerfile 留在根目录。镜像内的脚本路径和模型启动参数保持不变。
+从仓库根目录运行 `python3 deploy/build.py`、`python3 deploy/ray.py --help` 和 `python3 tools/export_request.py --help`。Dockerfile 留在根目录。模型启动参数保持不变。导出脚本在 Web 主机运行，测试脚本按需挂载，见[镜像自测](docs/capture.md#6-构建和验证边界)。
 
 ## 开发验证
 

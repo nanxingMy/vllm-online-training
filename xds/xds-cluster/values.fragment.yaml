@@ -1,0 +1,8 @@
+# Merge these entries by name into values.yaml. Preserve all existing entries.
+workerGroups:
+  taskExecutorGroup-card:
+    containerEnv:
+      - name: VLLM_HS_DIR
+        value: ""
+      - name: VLLM_HS_LAYERS
+        value: ""

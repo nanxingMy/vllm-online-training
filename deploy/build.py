@@ -38,9 +38,19 @@ def blob(t, data, kind):
     return {"mediaType": kind, "size": len(data), "digest": "sha256:" + h}
 
 
+def declare_capture_env(cfg):
+    """Match the Dockerfile while retaining inherited image settings."""
+    env = cfg.setdefault("config", {}).setdefault("Env", [])
+    names = {item.partition("=")[0] for item in env}
+    for key in ("VLLM_HS_DIR", "VLLM_HS_LAYERS"):
+        if key not in names:
+            env.append(key + "=")
+
+
 def main():
     manifest = get(digest)
     cfg = get(manifest["config"]["digest"])
+    declare_capture_env(cfg)
     out = Path("model_runner.patched")
     out.write_bytes(
         subprocess.check_output(
@@ -51,16 +61,12 @@ def main():
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as layer:
         add(layer, (prefix + runner).lstrip("/"), out.read_bytes())
-        add(layer, (prefix + "xds_hs.py").lstrip("/"), (ROOT / "hs_capture/xds_hs.py").read_bytes())
-        for module in sorted((ROOT / "hs_capture").glob("*.py")):
-            if module.name != "xds_hs.py":
-                add(layer, (prefix + "hs_capture/" + module.name).lstrip("/"), module.read_bytes())
-        for f in [
-            ROOT / "tools/assemble.py",
-            ROOT / "tools/export_request.py",
-            ROOT / "tests/image/test_capture.py",
-        ]:
-            add(layer, "opt/hidden-states/" + f.name, f.read_bytes())
+        for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
+            add(
+                layer,
+                (prefix + "hs_capture/" + module).lstrip("/"),
+                (ROOT / "xds" / "hs_capture" / module).read_bytes(),
+            )
     out.unlink()
     raw = buf.getvalue()
     h = hashlib.sha256(raw).hexdigest()

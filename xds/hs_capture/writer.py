@@ -30,7 +30,6 @@ class BatchWriter:
         self.meta = metadata
         self.cut = replay_start
         self.path = config.root / "spool" / uuid.uuid4().hex
-        self.path.mkdir(parents=True, mode=0o700)
         self.q = queue.Queue()
         self.lock = threading.Condition()
         self.inflight = 0
@@ -115,6 +114,8 @@ class BatchWriter:
             try:
                 if event is not None:
                     event.synchronize()
+                if not self.saved:
+                    self.path.mkdir(parents=True, mode=0o700, exist_ok=True)
                 self.save(step, ids, *data)
                 self.saved += 1
                 if self.saved == 1 or self.saved % 1000 == 0:
@@ -127,7 +128,8 @@ class BatchWriter:
                     )
             except Exception:
                 self.errors += 1
-                log.exception("HS write failed step=%d", step)
+                if self.errors == 1 or self.errors % 100 == 0:
+                    log.exception("HS write failed step=%d", step)
             finally:
                 self.release(size)
                 del item, data

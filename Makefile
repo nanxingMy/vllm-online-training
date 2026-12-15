@@ -9,6 +9,7 @@ check:
 	npx --yes eslint@9.39.1 console/static
 	$(PRETTIER) --check console/static eslint.config.mjs tests/*.mjs
 	$(PYTHON) -m unittest discover -s tests
+	$(PYTHON) -m unittest discover -s xds/tests/hs_capture
 	node --test tests/*.mjs
 
 format:

@@ -1,5 +1,6 @@
 """Configuration independent of Torch, the serving framework and the model."""
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,11 +51,17 @@ class CaptureConfig:
         marked = os.getenv("VLLM_HS_MARKED_ONLY", "0")
         if marked not in ("0", "1"):
             raise ValueError("VLLM_HS_MARKED_ONLY must be 0 or 1")
+        overflow = os.getenv("VLLM_HS_OVERFLOW", "drop")
+        if overflow == "block":
+            logging.getLogger(__name__).warning(
+                "Ignoring block mode for online capture; dropping on overflow"
+            )
+            overflow = "drop"
         return cls(
             root,
-            resolve_layers(os.getenv("VLLM_HS_LAYERS"), depth),
+            resolve_layers(os.getenv("VLLM_HS_LAYERS") or None, depth),
             int(os.getenv("VLLM_HS_MAX_BATCHES", "16")),
             int(os.getenv("VLLM_HS_MAX_BYTES", str(2**31))),
-            os.getenv("VLLM_HS_OVERFLOW", "drop" if marked == "1" else "block"),
+            overflow,
             marked == "1",
         )

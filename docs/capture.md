@@ -1,6 +1,6 @@
 # vLLM Hidden States 采集方案与实现
 
-> **版本说明**　35 节点历史部署的旧版在队列满时会丢批，历史测试中 10 次请求只有 4 条通过完整性校验。新源码默认等待可用写入空间，可能增加推理延迟。尚未替换线上镜像或重新测量 GPU 吞吐。镜像增量包由 `deploy/build.py` 生成。
+> **版本说明**　35 节点历史部署的旧版在队列满时会丢批，历史测试中 10 次请求只有 4 条通过完整性校验。在线采集优先保障推理，队列满时丢弃采集批次。尚未替换线上镜像或重新测量 GPU 吞吐。镜像增量包由 `deploy/build.py` 生成。
 
 本项目在 XDS 的 vLLM 0.34.0 镜像中接入模型原生 `aux_hidden_states`。调用方沿用原来的聊天接口。Prefill 和 Decode 各自在推理过程中写出按批次划分的 safetensors 文件。需要完整请求样本时，使用响应中的 `id` 和 `usage.total_tokens` 单独导出。
 
@@ -75,8 +75,7 @@ flowchart TD
     Sample -->|"num_rejected"| Submit["Capture.submit"]
     Pending --> Submit
     Submit --> Capacity{"队列和字节预算充足？"}
-    Capacity -->|"满且 block"| Wait["等待释放预算"] --> Capacity
-    Capacity -->|"满且 drop 或单批超限"| Drop["丢弃本批 · dropped 加一"]
+    Capacity -->|"队列满或单批超限"| Drop["丢弃本批 · dropped 加一"]
     Capacity -->|"是"| Copy["异步复制到 pinned CPU 内存<br/>记录 CUDA Event"]
     Copy --> Queue["有界队列"]
     Queue --> Writer["BatchWriter.write · 后台等待事件"]
@@ -90,19 +89,42 @@ flowchart TD
 |---|---|
 | [deploy/build.py](../deploy/build.py) / [Dockerfile](../Dockerfile) | 在原镜像上增加 Python 文件和补丁，继承启动命令。已验证 containerd 增量构建路径 |
 | [patch.py](../deploy/patch.py) | 校验原始 runner 的 SHA256，在 load_model、execute_model、sample_tokens 三处插入调用 |
-| [xds_hs.py](../hs_capture/xds_hs.py) | configure 开关、Capture 选层与分流、调用 BatchWriter |
-| [assemble.py](../tools/assemble.py) | 镜像内的严格拼接工具。按完整 worker ID 拼接，遇到额外位置也会拒绝 |
+| [xds_hs.py](../xds/hs_capture/xds_hs.py) | configure 开关、Capture 选层与分流、调用 BatchWriter |
+| [assemble.py](../tools/assemble.py) | Web 主机上的严格拼接工具。按完整 worker ID 拼接，遇到额外位置也会拒绝 |
 | [export_request.py](../tools/export_request.py) | 与 assemble.py 配套使用。按 XDS 响应 ID 匹配两侧分片，裁掉超出用量的尾部，校验并导出 |
 | [test_capture.py](../tests/image/test_capture.py) | 模拟层选取、TP 去重、拒绝 token、多请求拆分、重放掩码、缺失与重复位置测试 |
 | [ray.py](../deploy/ray.py) | 仅对零副本 Ray 工作组生成部署与回滚补丁，执行服务端 dry-run。运行 python3 deploy/ray.py --help 查看参数 |
 
 容器内 Python 包根目录为 `/usr/local/lib/python3.12/dist-packages/`。关键路径相对于该目录如下。
 
-- `xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
+- `hs_capture/xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 新镜像在 `/opt/hidden-states/` 中包含 `assemble.py`、`export_request.py` 和 `test_capture.py`。
+- 运行镜像只新增 `hs_capture/{__init__,config,writer,xds_hs}.py`。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
 
 ## 3. 启用采集
+
+### XDS Helm 启动配置
+
+核对的基础镜像为 `master_bnt3_deepseek.20261207180827.BNT3.x86_64`，原始入口为 `vllm serve`，用户为 `service`。Dockerfile 和 containerd 两种构建路径都在采集镜像中声明空值 `VLLM_HS_DIR` 和 `VLLM_HS_LAYERS`。输出目录为空时关闭采集，层号为空时沿用默认选层。镜像不包含具体模型的输出路径。
+
+XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../examples/xds-hs.values.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
+
+**Helm 会整体替换数组。** 示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
+
+如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，仅允许 `/mnt/mtp/sfs/` 下的规范子目录。已有自定义挂载时请使用原存储方案。
+
+```bash
+# 在仓库根目录执行，替换为业务方的 Chart 副本和已合并的 values 路径
+CHART=/path/to/xds-cluster-copy
+VALUES=/path/to/merged-values.yaml
+# 仅在缺少 SFS 挂载时执行以下两行
+patch --dry-run -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
+patch -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
+# 离线渲染，不提交集群
+helm template xds-cluster "$CHART" -f "$VALUES" --show-only templates/raycluster-cluster.yaml
+```
+
+### 已渲染的 Pod 模板示例
 
 在已有工作组的 Pod 模板中合并以下字段。保留原容器参数、环境变量和挂载。35 节点已将 SFS 挂载到 `/mnt/mtp/sfs`，容器与宿主机使用相同目录。其他节点需要预先挂载同一存储并准备可写目录。
 
@@ -157,7 +179,7 @@ containers:
 | layer_ids | [L] | 张量第二维对应的实际层号 |
 | computed_mask | [T,L] | 滑窗重放未计算的层标记为 false |
 
-本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程通过 `VLLM_HS_MAX_BATCHES` 和 `VLLM_HS_MAX_BYTES` 控制在途批数和隐藏张量字节预算，默认 16 和 2147483648。队列满时 `VLLM_HS_OVERFLOW=block` 等待写盘，慢盘或存储停顿会影响推理。设为 `drop` 时直接丢批。单批超出整个字节预算时两种模式都会丢批并记录错误。检查 `saved`、`dropped`、`errors` 以及逐请求校验结果。原始分片无自动清理，需关注容量及小文件数量。
+本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程通过 `VLLM_HS_MAX_BATCHES` 和 `VLLM_HS_MAX_BYTES` 控制在途批数和隐藏张量字节预算，默认 16 和 2147483648。在线配置默认使用 `drop`，即使显式指定 `VLLM_HS_OVERFLOW=block` 也会告警并按 `drop` 处理。队列满或单批超过字节预算时直接跳过该批采集。检查 `saved`、`dropped`、`errors` 以及逐请求校验结果。原始分片无自动清理，需关注容量及小文件数量。
 
 ## 5. 从一次推理导出样本
 
@@ -214,7 +236,7 @@ print(data["layer_ids"].tolist(), data["computed_mask"].all().item())
 
 基础镜像为 `swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric/xds:master_bnt3_deepseek.20261207180827.BNT3.x86_64`。35 节点历史部署镜像为 `localhost/xds:hs-1214-fefa9bbc57`，manifest 为 `sha256:6c9659c417a76f363f99a66a270fd24d46beaa167b12091ef07d7c630a312610`。
 
-本次重构的镜像为 `localhost/xds:hs-f475385533`，已在 35 节点通过 CPU 自测，尚未上线。
+历史重构的镜像为 `localhost/xds:hs-f475385533`，已在 35 节点通过 CPU 自测，尚未上线。
 
 在已缓存相同基础镜像全部层的节点，从工程目录运行。前两种安装方式任选其一。`hs-delta.tar` 只含增量，不能直接作为完整 Docker 镜像加载。
 
@@ -226,7 +248,10 @@ ctr -n k8s.io images import hs-delta.tar
 python3 deploy/build.py
 
 # 对新构建版本做 CPU 自测
-ctr -n k8s.io run --rm "$(cat IMAGE)" hs-test python3 /opt/hidden-states/test_capture.py
+ctr -n k8s.io run --rm \
+  --mount "type=bind,src=$PWD/tests/image,dst=/opt/hs-tests,options=rbind:ro" \
+  --mount "type=bind,src=$PWD/tools,dst=/opt/hs-tools,options=rbind:ro" \
+  "$(cat IMAGE)" hs-test env PYTHONPATH=/opt/hs-tools python3 /opt/hs-tests/test_capture.py
 ctr -n k8s.io images export xds-hs-full.tar "$(cat IMAGE)"
 ```
 

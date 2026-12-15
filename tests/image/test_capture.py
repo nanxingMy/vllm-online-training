@@ -12,10 +12,10 @@ from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle
 from vllm.models.deepseek_v41.nvidia.model import DeepseekV4Model
 from vllm.models.glm5next.common.model import Glm5NextModel
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-from xds_hs import Capture, configure
 
 from hs_capture.config import CaptureConfig
 from hs_capture.writer import BatchWriter
+from hs_capture.xds_hs import Capture, configure
 
 
 def check_queue():
