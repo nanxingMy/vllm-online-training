@@ -1,5 +1,4 @@
 # XDS xds-cluster 1.0.20, card mode. Helm replaces lists.
-# Substitute ${VLLM_HS_DIR} before merging. Helm does not expand shell variables.
 # Preserve any extra containerEnv entries from the original values.
 workerGroups:
   taskExecutorGroup-card:
@@ -7,6 +6,6 @@ workerGroups:
       - name: RAY_grpc_client_keepalive_timeout_ms
         value: "30000"
       - name: VLLM_HS_DIR
-        value: "${VLLM_HS_DIR}"
+        value: "/mnt/mtp/sfs/n30008093/hidden-states"
       - name: VLLM_HS_LAYERS
         value: "36,37,38,last"

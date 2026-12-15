@@ -6,7 +6,7 @@ import os
 import socket
 from pathlib import Path
 
-from hs_capture.config import CaptureConfig, model_identifier
+from hs_capture.config import CaptureConfig
 from hs_capture.writer import BatchWriter
 
 log = logging.getLogger("xds_hs")
@@ -33,6 +33,8 @@ def configure(runner):
 
 class Capture:
     def __init__(self, runner, root, rank):
+        if not root.is_absolute():
+            raise ValueError("VLLM_HS_DIR must be absolute")
         if runner.use_pp or runner.pcp_manager is not None or runner.dcp_size != 1:
             raise ValueError("HS requires PP=PCP=DCP=1")
         if runner.cache_config.kv_sharing_fast_prefill or runner.is_pooling_model:
@@ -63,7 +65,7 @@ class Capture:
         self.replay = getattr(holder, "decoder_replay_layers", None)
         self.meta = dict(
             schema="xds-hs-1",
-            model=model_identifier(str(runner.model_config.model)),
+            model=str(runner.model_config.model),
             architecture=type(model).__name__,
             host=socket.gethostname(),
             layers=json.dumps(layers),
@@ -85,7 +87,7 @@ class Capture:
                     raise RestoreError("Cannot restore original auxiliary layers") from exc
                 raise
         runner.use_aux_hidden_state_outputs = True
-        log.warning("HS enabled %s original=%s", self.meta, original)
+        log.warning("HS enabled %s original=%s dir=%s", self.meta, original, root)
         # Keep the same native output layout on every TP rank even if storage fails.
         if not rank:
             try:

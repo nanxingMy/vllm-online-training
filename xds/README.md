@@ -27,12 +27,12 @@ git archive --format=tar.gz --prefix=xds/ -o xds-integration.tar.gz HEAD:xds
 set -eu
 runner=vllm/v1/worker/gpu/model_runner.py
 echo "25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2  ${VLLM_SRC:?}/$runner" | sha256sum -c -
-git -C "$VLLM_SRC" apply --check < "$runner.patch"
-git -C "$VLLM_SRC" apply < "$runner.patch"
+git -C "$VLLM_SRC" apply --check "$PWD/$runner.patch"
+git -C "$VLLM_SRC" apply "$PWD/$runner.patch"
 python3 -m unittest discover -s tests/hs_capture
 ```
 
-测试依赖 torch 和 safetensors。重建并安装修改后的 vLLM，再合入镜像片段。在有安装权限的构建阶段使用 BuildKit，片段通过当前解释器定位 vLLM。若直接从原始镜像派生，可用本项目根目录的 Dockerfile 自动打补丁，两种路径只选其一。根目录的 hs_capture 是兼容原导入路径的符号链接。
+测试依赖 torch 和 safetensors。重建并安装修改后的 vLLM，再合入镜像片段。片段使用已核对的 Python 3.12 dist-packages 路径，其他镜像请按实际解释器调整。若直接从原始镜像派生，可用本项目根目录的 Dockerfile 自动打补丁，两种路径只选其一。根目录的 hs_capture 是兼容原导入路径的符号链接。
 
 ## 2. 配置业务实例
 
@@ -40,16 +40,16 @@ python3 -m unittest discover -s tests/hs_capture
 
 ```yaml
 - name: VLLM_HS_DIR
-  value: "${VLLM_HS_DIR}"
+  value: "/mnt/mtp/sfs/n30008093/hidden-states"
 - name: VLLM_HS_LAYERS
   value: "36,37,38,last"
 ```
 
-Helm 不会展开环境变量，合并前需替换 `${VLLM_HS_DIR}`。已有挂载时可填相对于模型进程工作目录的路径。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
+目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
 本目录的 Dockerfile 片段默认设置 `VLLM_HS_MARKED_ONLY=1`。共享服务使用根目录派生镜像时需显式设置该值。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
 
-若容器已可写共享目录，跳过挂载补丁。仅使用补丁时需通过 Helm 参数 `--set-string hsSfsRoot="$HS_SFS_ROOT"` 指定允许的共享根目录。由部署环境提供 Kubernetes 所需的完整挂载路径，采集目录必须是该根目录的规范子目录。应用补丁前确认各节点已挂载同一 SFS 并预建可写子目录，再在本目录执行，CHART 指向 Chart 副本。
+若容器已可写共享目录，跳过挂载补丁。否则确认各节点已挂载同一 SFS 并预建可写子目录，再在本目录执行，CHART 指向 Chart 副本。
 
 ```bash
 patch --dry-run -F0 -d "${CHART:?}" -p1 < xds-cluster/templates/raycluster-cluster.yaml.patch

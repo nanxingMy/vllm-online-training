@@ -1,6 +1,6 @@
 --- a/templates/raycluster-cluster.yaml
 +++ b/templates/raycluster-cluster.yaml
-@@ -317,2 +317,13 @@
+@@ -317,2 +317,12 @@
    {{- range $index, $teGroupValues := $.Values.taskExecutorGroups }}
 +  {{- $hsDir := "" }}
 +  {{- range $entry := $values.containerEnv }}
@@ -9,19 +9,18 @@
 +    {{- end }}
 +  {{- end }}
 +  {{- $hsDir = get ($teGroupValues.containerEnvOverrides | default dict) "VLLM_HS_DIR" | default $hsDir }}
-+  {{- $root := $.Values.hsSfsRoot | default "" }}
-+  {{- if and $hsDir (or (not (isAbs $root)) (eq (dir $root) $root) (ne (clean $root) $root) (not (hasPrefix (printf "%s/" $root) $hsDir)) (ne (clean $hsDir) $hsDir) $values.volumes $values.volumeMounts) }}
++  {{- if and $hsDir (or (not (hasPrefix "/mnt/mtp/sfs/" $hsDir)) (ne (clean $hsDir) $hsDir) $values.volumes $values.volumeMounts) }}
 +    {{- fail "Use a clean SFS subdirectory with default TE mounts, or supply your own mount" }}
 +  {{- end }}
    {{- /* LMCache runs inside the Prefill TE pod.  The ordinal prevents a host-network
-@@ -568,2 +579,6 @@
-                 name: local-volume
+@@ -560,2 +570,6 @@
+             volumeMounts:
 +              {{- if $hsDir }}
 +              - mountPath: {{ $hsDir | quote }}
 +                name: hs-sfs
 +              {{- end }}
-               {{- if $values.ems }}
-@@ -1169,2 +1184,8 @@
+               - mountPath: /tmp/ray
+@@ -1169,2 +1183,8 @@
          volumes:
 +          {{- if $hsDir }}
 +          - name: hs-sfs

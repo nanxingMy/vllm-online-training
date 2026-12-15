@@ -121,7 +121,7 @@ class BatchWriter:
                 if self.saved == 1 or self.saved % 1000 == 0:
                     log.warning(
                         "HS %s saved=%d dropped=%d errors=%d",
-                        self.path.name,
+                        self.path,
                         self.saved,
                         self.dropped,
                         self.errors,

@@ -111,7 +111,7 @@ XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和
 
 **Helm 会整体替换数组。** 先将 `${VLLM_HS_DIR}` 替换为实际目录，Helm 不负责展开变量。示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
 
-如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，在部署环境中设置 `HS_SFS_ROOT`，仅允许部署方指定的 `hsSfsRoot` 下的规范子目录。已有自定义挂载时请使用原存储方案。
+如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，仅允许补丁中规定的共享存储根目录下的规范子目录。已有自定义挂载时请使用原存储方案。
 
 ```bash
 # 在仓库根目录执行，替换为业务方的 Chart 副本和已合并的 values 路径
@@ -120,8 +120,8 @@ VALUES=./merged-values.yaml
 # 仅在缺少 SFS 挂载时执行以下两行
 patch --dry-run -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
 patch -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
-# 应用挂载补丁后离线渲染，不提交集群。已有挂载时省略 --set-string 参数
-helm template xds-cluster "$CHART" -f "$VALUES" --set-string hsSfsRoot="${HS_SFS_ROOT:?}" --show-only templates/raycluster-cluster.yaml
+# 应用挂载补丁后离线渲染，不提交集群
+helm template xds-cluster "$CHART" -f "$VALUES" --show-only templates/raycluster-cluster.yaml
 ```
 
 ### 已渲染的 Pod 模板示例
@@ -151,7 +151,7 @@ containers:
         value: "trtllm_batch_decode_mla,fp4_gemm,mxfp8_gemm,flashinfer::trtllm_fp4_block_scale_moe,trtllm_fp4_block_scale_moe"
 ```
 
-- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。设置可写目录即可开启。相对目录以模型进程工作目录为基准。各实例和 TP rank 的层配置应一致。
+- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。由部署环境传入容器内可写目录的完整路径即可开启。各实例和 TP rank 的层配置应一致。
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
 - **启动调优**　首次部署因 FlashInfer 调优耗时触发约 35 分钟的 XDS 初始化超时。这里列出 35 节点实际使用的跳过列表。它独立于采集开关，可能影响吞吐，尚未做性能对比。
 - **部署范围**　配置片段只描述已有 RayCluster 的 worker 模板。复制到新集群还需完成 XDS 资源登记、工作组副本设置和端口分配。当前本地镜像未推送到 SWR。

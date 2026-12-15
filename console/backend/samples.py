@@ -7,9 +7,7 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 
-from hs_capture.config import model_identifier
-
-from .decoders import decode
+from .decoders import decode, model_identifier
 
 
 def fingerprint(p):

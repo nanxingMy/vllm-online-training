@@ -1,5 +1,6 @@
 """Optional, local tokenizer profiles keyed by model identifier."""
 
+import hashlib
 import json
 import logging
 import os
@@ -9,7 +10,17 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-from hs_capture.config import model_identifier
+
+def model_identifier(source: str) -> str:
+    """Keep local model directories private while distinguishing equal model names."""
+    path = Path(source)
+    if not path.is_absolute():
+        return source
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    name = path.name
+    if name.startswith("v") and name[1:].isdigit() and path.parent.name:
+        name = f"{path.parent.name}/{name}"
+    return f"local-{digest}/{name}"
 
 
 @dataclass(frozen=True)

@@ -32,16 +32,10 @@ class ConfigurationTests(unittest.TestCase):
                 CaptureConfig.from_env(Path.cwd() / "data", 40).layers, (36, 37, 38, 40)
             )
 
-    def test_relative_directory(self):
-        cfg = CaptureConfig.from_env(Path("data"), 40)
-        self.assertEqual(cfg.root, Path.cwd() / "data")
-        with self.assertRaises(ValueError):
-            CaptureConfig.from_env(Path("${VLLM_HS_DIR}"), 40)
-
     def test_limits(self):
         for kwargs in [dict(batches=0), dict(max_bytes=-1), dict(overflow="unknown")]:
             with self.assertRaises(ValueError):
-                CaptureConfig(Path("data"), (1,), **kwargs)
+                CaptureConfig(Path.cwd() / "data", (1,), **kwargs)
 
     def test_patch(self):
         group = dict(
