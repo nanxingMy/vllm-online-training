@@ -7,8 +7,8 @@ import socket
 from contextlib import suppress
 from pathlib import Path
 
-from hs_capture.config import CaptureConfig
-from hs_capture.writer import BatchWriter
+from .config import CaptureConfig
+from .writer import BatchWriter
 
 log = logging.getLogger("xds_hs")
 

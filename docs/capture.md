@@ -97,9 +97,9 @@ flowchart TD
 
 构建时由容器内 Python 解释器定位 vLLM 所在的包目录。关键路径相对于该目录如下。
 
-- `hs_capture/xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
+- `xds/hs_capture/xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 运行镜像只新增 `hs_capture/{__init__,config,writer,xds_hs}.py`。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
+- 运行镜像只新增 `xds/hs_capture/{__init__,config,writer,xds_hs}.py`。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
 
 ## 3. 启用采集
 
@@ -107,54 +107,14 @@ flowchart TD
 
 核对的基础镜像为 `master_bnt3_deepseek.20261207180827.BNT3.x86_64`，原始入口为 `vllm serve`，用户为 `service`。Dockerfile 和 containerd 两种构建路径都在采集镜像中声明空值 `VLLM_HS_DIR` 和 `VLLM_HS_LAYERS`。输出目录为空时关闭采集，层号为空时沿用默认选层。镜像不包含具体模型的输出路径。
 
-XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../xds/xds-cluster/values.enabled.example.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
+XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和 `global.taskExecutorGroupType=card` 时，实际启动由 RayCluster 的 worker 模板控制。将 [示例 values](../xds/deploy_template/xds_template/k8s/xds-cluster/values.enabled.example.yaml) 中的两项 `VLLM_HS_*` 合并到原有 `workerGroups.taskExecutorGroup-card.containerEnv`。不要放入所有角色共享的 `common.containerEnv`。检查各 `taskExecutorGroups[].containerEnvOverrides` 没有覆盖这两个值。保留现有镜像地址配置方式，由业务方选择相应的采集镜像。
 
 **Helm 会整体替换数组。** 先将 `${VLLM_HS_DIR}` 替换为实际目录，Helm 不负责展开变量。示例保留了此次核对的 keepalive 设置。其他部署若有更多条目，应先将它们一并保留，不可直接覆盖原列表。Web 的 `HS_ROOT` 指向同一存储，模型的 `VLLM_HS_DIR` 必须是容器内路径。
 
-如果容器已挂载对应 SFS 路径，只改上述两项。现场模板仅挂载了模型权重盘，缺少该 SFS 挂载。在每个工作节点已挂载 SFS 并预建目录、服务用户有写权限的前提下，可在 **Chart 副本** 上使用[可选挂载补丁](../xds/xds-cluster/templates/raycluster-cluster.yaml.patch)。补丁只适用于上述版本的默认 TE 挂载分支，使用 `VLLM_HS_DIR` 生成同路径 hostPath 和 volumeMount，仅允许补丁中规定的共享存储根目录下的规范子目录。已有自定义挂载时请使用原存储方案。
-
-```bash
-# 在仓库根目录执行，替换为业务方的 Chart 副本和已合并的 values 路径
-CHART=./xds-cluster-copy
-VALUES=./merged-values.yaml
-# 仅在缺少 SFS 挂载时执行以下两行
-patch --dry-run -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
-patch -F0 -d "$CHART" -p1 < xds/xds-cluster/templates/raycluster-cluster.yaml.patch
-# 应用挂载补丁后离线渲染，不提交集群
-helm template xds-cluster "$CHART" -f "$VALUES" --show-only templates/raycluster-cluster.yaml
-```
-
-### 已渲染的 Pod 模板示例
-
-在已有工作组的 Pod 模板中合并以下字段。保留原容器参数、环境变量和挂载。示例中的变量由部署方在提交前替换，容器与宿主机使用相同目录。其他节点需要预先挂载同一存储并准备可写目录。
-
-```yaml
-# spec.workerGroupSpecs[*].template.spec 中的相关字段
-volumes:
-  - name: hs-sfs
-    hostPath:
-      path: ${VLLM_HS_DIR}
-      type: Directory
-containers:
-  - name: ray-worker
-    image: localhost/xds:hs-f475385533  # 重新构建后以 IMAGE 文件为准
-    imagePullPolicy: IfNotPresent
-    volumeMounts:
-      - name: hs-sfs
-        mountPath: ${VLLM_HS_DIR}
-    env:
-      - name: VLLM_HS_DIR
-        value: ${VLLM_HS_DIR}
-      - name: VLLM_HS_LAYERS
-        value: "36,37,38,last"
-      - name: VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS
-        value: "trtllm_batch_decode_mla,fp4_gemm,mxfp8_gemm,flashinfer::trtllm_fp4_block_scale_moe,trtllm_fp4_block_scale_moe"
-```
+采集代码随 XDS 包交付。将输出目录设置为工作容器已有的可写目录。Web 端拼接样本时需要能读取同一份数据。直接合入源码的步骤见 [XDS 出包说明](../xds/README.md)。
 
 - **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。由部署环境传入容器内可写目录的完整路径即可开启。各实例和 TP rank 的层配置应一致。
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
-- **启动调优**　首次部署因 FlashInfer 调优耗时触发约 35 分钟的 XDS 初始化超时。这里列出 35 节点实际使用的跳过列表。它独立于采集开关，可能影响吞吐，尚未做性能对比。
-- **部署范围**　配置片段只描述已有 RayCluster 的 worker 模板。复制到新集群还需完成 XDS 资源登记、工作组副本设置和端口分配。当前本地镜像未推送到 SWR。
 
 在线采集优先保留推理结果。采集失败或队列已满时，分片可能不完整。连续 3 次写入或拷贝失败后停用当前写入器，退出时最多等待后台写入 1 秒。只将通过完整性校验的样本交给训练。详见[故障隔离边界](../xds/README.md#4-故障隔离边界)。
 

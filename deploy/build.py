@@ -77,7 +77,7 @@ sys.stdout.buffer.write((root / sys.argv[1]).read_bytes())
         for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
             add(
                 layer,
-                (prefix / "hs_capture" / module).as_posix(),
+                (prefix / "xds" / "hs_capture" / module).as_posix(),
                 (ROOT / "xds" / "hs_capture" / module).read_bytes(),
             )
     out.unlink()

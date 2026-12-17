@@ -8,7 +8,7 @@ from pathlib import Path
 from shutil import copyfile
 
 vllm = Path(find_spec("vllm").origin).parent
-target = vllm.parent / "hs_capture"
+target = Path(find_spec("xds").origin).parent / "hs_capture"
 target.mkdir(exist_ok=True)
 for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
     copyfile(Path("hs-src") / module, target / module)

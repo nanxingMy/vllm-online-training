@@ -13,9 +13,9 @@ from vllm.models.deepseek_v41.nvidia.model import DeepseekV4Model
 from vllm.models.glm5next.common.model import Glm5NextModel
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from hs_capture.config import CaptureConfig
-from hs_capture.writer import BatchWriter
-from hs_capture.xds_hs import Capture, configure
+from xds.hs_capture.config import CaptureConfig
+from xds.hs_capture.writer import BatchWriter
+from xds.hs_capture.xds_hs import Capture, configure
 
 
 def check_queue():

@@ -1,62 +1,62 @@
 # XDS 可选 Hidden States 采集
 
-本目录按已核对的 vLLM 安装路径和 xds-cluster 1.0.20 Chart 组织。XDS 内部仓库的构建目录尚未核实，下面的路径分别相对于镜像构建上下文、vLLM 源码根和 Chart 根。请按表合入，避免把补丁文件本身放进 Helm 的 templates 目录。
+在 236 集群的 DeepSeek 与 GLM TaskExecutor 容器中，Python 3.12 的包目录同时包含 `xds/` 和 `vllm/`。新增的采集模块作为 `xds.hs_capture` 子包随 XDS 安装。两个镜像的 `opt/xds/script` 存放运维脚本。以下路径分别相对于 Python 包目录和镜像构建上下文。
 
-| 本目录文件 | 合入位置和方式 |
-|---|---|
-| `hs_capture/{__init__,config,writer,xds_hs}.py` | 新增到镜像构建上下文的 `hs_capture/`。分别提供包入口、配置、异步写盘和模型适配 |
-| [model_runner.py.patch](vllm/v1/worker/gpu/model_runner.py.patch) | 应用到 `vllm/v1/worker/gpu/model_runner.py`，只涉及加载、执行、采样三处 |
-| [Dockerfile.fragment](Dockerfile.fragment) | 合入最终镜像的 Dockerfile，放在安装已打补丁的 vLLM 之后。保留原用户和启动入口 |
-| [values.fragment.yaml](xds-cluster/values.fragment.yaml) | 按 name 将两项合并到 `xds-cluster/values.yaml`，默认均为空 |
-| [raycluster-cluster.yaml.patch](xds-cluster/templates/raycluster-cluster.yaml.patch) | 仅在缺少共享挂载且使用默认 TE 挂载时应用到 Chart 副本 |
-| [隔离测试](tests/hs_capture/test_capture_isolation.py) | 放入测试目录，运行镜像无需携带 |
+| 已取样的运行镜像 | Chart 来源 | 核验结果 |
+|---|---|---|
+| `master_bnt3_deepseek.20261214155315.BNT3.x86_64` | Helm release `xds-cluster` | 3 个运行中的 TE 使用同一镜像摘要，Prefill runner 与补丁要求的源文件摘要相同 |
+| `master_bnt3_glm.20261216222345.BNT3.x86_64` | Helm release `xds`，镜像也携带 `opt/deploy_template/xds_template/k8s/xds-cluster` | 13 个运行中的 TE 使用同一镜像摘要，Prefill runner 与 DeepSeek 一致。取样的 GLM Prefill 使用 PP0 和 PP1，当前采集器要求 PP=1，会跳过这类实例 |
 
-## 单独提取 XDS 文件
+## 1. 直接合入 XDS 出包
 
-在 vllm-online-training 仓库根目录执行以下命令，导出的目录包含采集源码、补丁、配置、测试和本说明。无需复制 Web 服务或训练工具。
+236 上已根据两套 Pod 的原始文件生成相同的 `xds-package-overlay/`。目录内容与 Python 包根目录对齐。
 
-```bash
-git archive --format=tar.gz --prefix=xds/ -o xds-integration.tar.gz HEAD:xds
+```text
+xds-package-overlay/
+├── xds/hs_capture/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── writer.py
+│   └── xds_hs.py
+└── vllm/v1/worker/gpu/model_runner.py
 ```
 
-## 1. 合入推理代码
+将 `xds/hs_capture/` 放入 XDS 工程中含 `xds/__init__.py` 的 Python 包，再将 `model_runner.py` 合入实际用于构建 vLLM 的同名路径。若构建系统在镜像中分别安装两个 wheel，分别出包并确认最终镜像带上这五个文件。其余模型、训练和 Web 代码沿用现有工程。两套取样镜像的原始 runner 摘要均为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。
 
-在本目录执行，先设置 VLLM_SRC 指向实际用于构建 wheel 的 vLLM 工作树。补丁对应已核对的 XDS DeepSeek 镜像。版本不同需重新核对辅助层接口、层号、分片和投机解码返回值。
+也可以基于同版本源码重新生成这五个文件。在本项目根目录执行，输入为同时包含 xds 和 vllm 两个 Python 包的父目录，输出为一个新目录。
 
 ```bash
-set -eu
-runner=vllm/v1/worker/gpu/model_runner.py
-echo "25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2  ${VLLM_SRC:?}/$runner" | sha256sum -c -
-git -C "$VLLM_SRC" apply --check "$PWD/$runner.patch"
-git -C "$VLLM_SRC" apply "$PWD/$runner.patch"
-python3 -m unittest discover -s tests/hs_capture
+python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-package-overlay
 ```
 
-测试依赖 torch 和 safetensors。重建并安装修改后的 vLLM，再合入镜像片段。片段使用已核对的 Python 3.12 dist-packages 路径，其他镜像请按实际解释器调整。若直接从原始镜像派生，可用本项目根目录的 Dockerfile 自动打补丁，两种路径只选其一。根目录的 hs_capture 是兼容原导入路径的符号链接。
+在出包后的镜像中验证 Python 实际加载的模块与 runner 接入点。
+
+```bash
+python3 -B - <<'PYTHON'
+import inspect
+from xds.hs_capture.xds_hs import configure
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+assert "from xds.hs_capture.xds_hs import configure" in inspect.getsource(GPUModelRunner.load_model)
+print(configure.__module__)
+PYTHON
+```
 
 ## 2. 配置业务实例
 
-[启用示例](xds-cluster/values.enabled.example.yaml) 保留了现场的 keepalive 配置。在 card 模式下，将以下条目合并到 `workerGroups.taskExecutorGroup-card.containerEnv`，保留已有项。Helm 会整体替换列表，不能直接用片段覆盖。检查 Prefill 和 Decode 的 containerEnvOverrides。
+[启用示例](deploy_template/xds_template/k8s/xds-cluster/values.enabled.example.yaml) 保留了现场的 keepalive 配置。在 card 模式下，将以下条目合并到 `workerGroups.taskExecutorGroup-card.containerEnv`，保留已有项。Helm 会整体替换列表，不能直接用片段覆盖。检查 Prefill 和 Decode 的 containerEnvOverrides。
 
 ```yaml
 - name: VLLM_HS_DIR
-  value: "/mnt/mtp/sfs/n30008093/hidden-states"
+  value: "${VLLM_HS_DIR}"
 - name: VLLM_HS_LAYERS
   value: "36,37,38,last"
 ```
 
-目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
+Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-本目录的 Dockerfile 片段默认设置 `VLLM_HS_MARKED_ONLY=1`。共享服务使用根目录派生镜像时需显式设置该值。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
+共享服务应在现有启动配置中显式设置 `VLLM_HS_MARKED_ONLY=1`。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
 
-若容器已可写共享目录，跳过挂载补丁。否则确认各节点已挂载同一 SFS 并预建可写子目录，再在本目录执行，CHART 指向 Chart 副本。
-
-```bash
-patch --dry-run -F0 -d "${CHART:?}" -p1 < xds-cluster/templates/raycluster-cluster.yaml.patch
-patch -F0 -d "$CHART" -p1 < xds-cluster/templates/raycluster-cluster.yaml.patch
-```
-
-使用业务原有参数执行 helm template，检查启用时各 TE 容器的环境变量和路径，关闭时不新增挂载。自定义挂载沿用业务存储方案。
+将配置传给 Prefill 和 Decode 的工作容器。输出目录使用容器内已有的可写位置。
 
 ## 3. 验收与回退
 

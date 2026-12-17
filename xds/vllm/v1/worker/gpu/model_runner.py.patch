@@ -8,7 +8,7 @@
 +            self._hs = self._hs_pending = self._hs_draft = None
 +            if os.getenv("VLLM_HS_DIR"):
 +                try:
-+                    from hs_capture.xds_hs import configure
++                    from xds.hs_capture.xds_hs import configure
 +                    self._hs_native_aux = self.use_aux_hidden_state_outputs
 +                    self._hs = configure(self)
 +                    if self._hs is not None:

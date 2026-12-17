@@ -1,5 +1,0 @@
-# Insert into the final XDS stage after installing the patched vLLM.
-# Build context is the XDS source root, with hs_capture/ at its top level.
-ENV VLLM_HS_DIR="" VLLM_HS_LAYERS="" VLLM_HS_MARKED_ONLY="1"
-COPY hs_capture/__init__.py hs_capture/config.py hs_capture/writer.py hs_capture/xds_hs.py /usr/local/lib/python3.12/dist-packages/hs_capture/
-RUN python3 -B -c "from hs_capture.xds_hs import configure"
