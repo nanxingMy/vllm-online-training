@@ -2,17 +2,21 @@ FROM swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric/xds:master_bnt3_deepsee
 # Set per model at launch. An empty directory keeps capture disabled.
 ENV VLLM_HS_DIR="" VLLM_HS_LAYERS=""
 USER root
-RUN --mount=type=bind,source=xds/hs_capture,target=hs-src --mount=type=bind,source=deploy/patch.py,target=hs-patch.py python3 -B - <<'PYTHON'
+RUN --mount=type=bind,source=xds,target=hs-build python3 -B - <<'PYTHON'
 from importlib.util import find_spec
 from pathlib import Path
-from shutil import copyfile
-
-vllm = Path(find_spec("vllm").origin).parent
-target = Path(find_spec("xds").origin).parent / "hs_capture"
-target.mkdir(exist_ok=True)
-for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
-    copyfile(Path("hs-src") / module, target / module)
 from runpy import run_path
-run_path("hs-patch.py")["patch"](vllm / "v1/worker/gpu/model_runner.py")
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+
+root = Path(find_spec("vllm_xds_engine").origin).parent.parent
+with TemporaryDirectory() as tmp:
+    output = Path(tmp) / "overlay"
+    run_path("hs-build/prepare_package.py")["prepare"](root, output)
+    for source in output.rglob("*"):
+        if source.is_file():
+            target = root / source.relative_to(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copyfile(source, target)
 PYTHON
 USER service

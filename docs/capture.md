@@ -7,7 +7,7 @@
 ## 模块边界与开发检查
 
 - `hs_capture/config.py` 解析选层和队列配置，`hs_capture/writer.py` 负责有界缓冲、异步写盘及计数。两者均无需导入 vLLM。
-- `xds_hs.py` 和 `patch.py` 适配当前镜像的 GPUModelRunner。新模型需支持原生辅助层输出，并验证层号含义、张量布局和分片方式。更换 runner 版本需重新核对补丁和源码摘要。
+- `xds_hs.py` 和 `hidden_states_patch.py` 适配当前镜像的 GPUModelRunner。新模型需支持原生辅助层输出，并验证层号含义、张量布局和分片方式。更换 runner 版本需重新核对补丁和源码摘要。
 - `assemble.py` 负责请求拼接和校验，`export_request.py` 封装 XDS ID 与总长度规则。控制台只读取通过校验的请求文件。
 - `console/backend/` 提供文件校验、解码和清单 API。`console/static/` 将 API、图表、界面组件和页面交互分开。训练侧只消费 `hs-manifest-1`。
 
@@ -87,8 +87,8 @@ flowchart TD
 
 | 文件 | 职责与阅读顺序 |
 |---|---|
-| [deploy/build.py](../deploy/build.py) / [Dockerfile](../Dockerfile) | 在原镜像上增加 Python 文件和补丁，继承启动命令。已验证 containerd 增量构建路径 |
-| [patch.py](../deploy/patch.py) | 校验原始 runner 的 SHA256，在 load_model、execute_model、sample_tokens 三处插入调用 |
+| [deploy/build.py](../deploy/build.py) / [Dockerfile](../Dockerfile) | 在原镜像上增加 Python 文件和补丁，继承启动命令 |
+| [hidden_states_patch.py](../xds/vllm_xds_engine/hidden_states_patch.py) | 校验原始 runner 的 SHA256，在进程内为 load_model、execute_model、sample_tokens 接入采集 |
 | [xds_hs.py](../xds/hs_capture/xds_hs.py) | configure 开关、Capture 选层与分流、调用 BatchWriter |
 | [assemble.py](../tools/assemble.py) | Web 主机上的严格拼接工具。按完整 worker ID 拼接，遇到额外位置也会拒绝 |
 | [export_request.py](../tools/export_request.py) | 与 assemble.py 配套使用。按 XDS 响应 ID 匹配两侧分片，裁掉超出用量的尾部，校验并导出 |
@@ -97,9 +97,9 @@ flowchart TD
 
 构建时由容器内 Python 解释器定位 vLLM 所在的包目录。关键路径相对于该目录如下。
 
-- `xds/hs_capture/xds_hs.py` 为采集模块，`vllm/v1/worker/gpu/model_runner.py` 为打补丁后的执行入口。
+- `xds/hs_capture/xds_hs.py` 为采集模块，`vllm_xds_engine/hidden_states_patch.py` 为插件入口。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 运行镜像只新增 `xds/hs_capture/{__init__,config,writer,xds_hs}.py`。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
+- 运行镜像新增四个采集模块和引擎插件，并更新引擎 wheel 的插件入口元数据。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
 
 ## 3. 启用采集
 

@@ -1,6 +1,6 @@
-import inspect
 import os
 import tempfile
+from importlib.metadata import entry_points
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -11,7 +11,8 @@ from safetensors.torch import load_file
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.models.deepseek_v41.nvidia.model import DeepseekV4Model
 from vllm.models.glm5next.common.model import Glm5NextModel
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu import model_runner
+from vllm_xds_engine import hidden_states_patch
 
 from xds.hs_capture.config import CaptureConfig
 from xds.hs_capture.writer import BatchWriter
@@ -50,9 +51,30 @@ def check_queue():
 
 def main():
     check_queue()
-    assert "self._hs.submit" in inspect.getsource(GPUModelRunner.sample_tokens)
-    assert "configure(self)" in inspect.getsource(GPUModelRunner.load_model)
-    assert "self._hs.select" in inspect.getsource(GPUModelRunner.execute_model)
+    (ep,) = entry_points(group="vllm.general_plugins", name="xds_hidden_states")
+    register = ep.load()
+    cls = model_runner.GPUModelRunner
+    methods = ("load_model", "execute_model", "sample_tokens")
+    original = [getattr(cls, name) for name in methods]
+    path = Path(model_runner.__file__)
+    source = path.read_bytes()
+    with patch.dict(os.environ, {"VLLM_HS_DIR": ""}):
+        register()
+    assert original == [getattr(cls, name) for name in methods]
+    with patch.dict(os.environ, {"VLLM_HS_DIR": "."}):
+        with patch.object(hidden_states_patch, "RUNNER_SHA256", "unsupported"):
+            register()
+            assert original == [getattr(cls, name) for name in methods]
+        with patch.object(cls, "sample_tokens", lambda *_: None) as other_plugin:
+            register()
+            assert cls.load_model is original[0] and cls.execute_model is original[1]
+            assert cls.sample_tokens is other_plugin
+        register()
+        installed = [getattr(cls, name) for name in methods]
+        assert all(new is not old for new, old in zip(installed, original, strict=True))
+        register()
+        assert installed == [getattr(cls, name) for name in methods]
+    assert path.read_bytes() == source
     os.environ.pop("VLLM_HS_DIR", None)
     assert configure(None) is None
 

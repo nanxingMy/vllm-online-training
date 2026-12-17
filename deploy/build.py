@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import io
 import json
+import runpy
 import subprocess
 import tarfile
 import uuid
@@ -13,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 base = "swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric/xds:master_bnt3_deepseek.20261207180827.BNT3.x86_64"
 digest = "sha256:a7c04d5318c3ca6d3205d89002d6624490d24ed0e247550c6267f50b3b959aa6"
 ctr = ["ctr", "-n", "k8s.io"]
-runner = "vllm/v1/worker/gpu/model_runner.py"
 
 
 def get(d):
@@ -50,37 +50,33 @@ def main():
     manifest = get(digest)
     cfg = get(manifest["config"]["digest"])
     declare_capture_env(cfg)
-    out = Path("model_runner.patched")
     probe = """
 import sys
-from importlib.util import find_spec
-from pathlib import Path
+from importlib.metadata import distribution
 
-root = Path(find_spec("vllm").origin).parent.parent
-print(root, flush=True)
-sys.stdout.buffer.write((root / sys.argv[1]).read_bytes())
+dist = distribution("vllm-xds-engine")
+entry, = (p for p in dist.files if p.name == "entry_points.txt")
+print(dist.locate_file(""), entry, sep="\\n", flush=True)
+sys.stdout.buffer.write(dist.locate_file(entry).read_bytes())
 """
     response = subprocess.check_output(
-        ctr
-        + ["run", "--rm", base, "hs-read-" + uuid.uuid4().hex, "python3", "-B", "-c", probe, runner]
+        ctr + ["run", "--rm", base, "hs-read-" + uuid.uuid4().hex, "python3", "-B", "-c", probe]
     )
-    location, _, source = response.partition(b"\n")
-    root = Path(location.decode())
-    if not root.is_absolute() or ".." in root.parts or not source:
-        raise ValueError("Invalid vLLM package location")
+    location, entry, metadata = response.split(b"\n", 2)
+    root, entry = Path(location.decode()), Path(entry.decode())
+    if (
+        not root.is_absolute()
+        or entry.is_absolute()
+        or ".." in (*root.parts, *entry.parts)
+        or entry.name != "entry_points.txt"
+    ):
+        raise ValueError("Invalid XDS engine package location")
+    files = runpy.run_path(str(ROOT / "xds/prepare_package.py"))["overlay"](entry, metadata)
     prefix = root.relative_to(root.anchor)
-    out.write_bytes(source)
-    subprocess.run(["python3", str(ROOT / "deploy/patch.py"), str(out)], check=True)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as layer:
-        add(layer, (prefix / runner).as_posix(), out.read_bytes())
-        for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
-            add(
-                layer,
-                (prefix / "xds" / "hs_capture" / module).as_posix(),
-                (ROOT / "xds" / "hs_capture" / module).read_bytes(),
-            )
-    out.unlink()
+        for relative, data in files.items():
+            add(layer, (prefix / relative).as_posix(), data)
     raw = buf.getvalue()
     h = hashlib.sha256(raw).hexdigest()
     name = "localhost/xds:hs-" + h[:10]

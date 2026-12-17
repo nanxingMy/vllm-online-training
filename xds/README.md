@@ -9,41 +9,51 @@
 
 ## 1. 直接合入 XDS 出包
 
-仓库中的 [完整 runner](vllm/v1/worker/gpu/model_runner.py) 已包含 [同目录补丁](vllm/v1/worker/gpu/model_runner.py.patch)。出包时可直接复制完整文件。四个采集模块位于 [hs_capture/](hs_capture/)。
+在 XDS 源码中只需合入以下三项。位置相对于各自 Python 工程的包根目录。
 
-236 上已根据两套 Pod 的原始文件生成相同的 `xds-package-overlay/`。目录内容与 Python 包根目录对齐。
+| 合入位置 | 内容 |
+|---|---|
+| `vllm_xds_engine/hidden_states_patch.py` | 复制 [运行时补丁](vllm_xds_engine/hidden_states_patch.py)。在进程启动时检查已安装 runner 的源码摘要和方法，再将三个采集接入点安装到内存中 |
+| `vllm_xds_engine` 的 wheel 构建配置 | 将 [entry points 片段](vllm_xds_engine/entry_points.fragment.toml) 合并到现有构建配置。使用 setuptools 的 `setup.py` 时，把同名分组和入口加到已有 `entry_points`，保留 `xds.backend` |
+| `xds/hs_capture/` | 复制 [四个采集模块](hs_capture/)，随 XDS wheel 安装 |
 
-```text
-xds-package-overlay/
-├── xds/hs_capture/
-│   ├── __init__.py
-│   ├── config.py
-│   ├── writer.py
-│   └── xds_hs.py
-└── vllm/v1/worker/gpu/model_runner.py
+```mermaid
+flowchart LR
+    XDS[XDS TaskExecutor] --> P[Prefill worker]
+    XDS --> D[Decode worker]
+    P --> E[vLLM general plugins]
+    D --> E
+    E --> G{VLLM_HS_DIR 已设置}
+    G -->|是| H[校验 runner 并在内存中接入采集]
+    G -->|否| N[原推理流程]
+    H --> L[load_model 配置原生辅助层]
+    L --> F[execute_model 分流投机解码和采集层]
+    F --> S[sample_tokens 剔除拒绝 token]
+    S --> W[TP rank 0 异步写入 spool]
 ```
 
-将 `xds/hs_capture/` 放入 XDS 工程中含 `xds/__init__.py` 的 Python 包，再将 `model_runner.py` 合入实际用于构建 vLLM 的同名路径。若构建系统在镜像中分别安装两个 wheel，分别出包并确认最终镜像带上这五个文件。其余模型、训练和 Web 代码沿用现有工程。两套取样镜像的原始 runner 摘要均为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。
+236 上取样的 DeepSeek 和 GLM Prefill、Decode 使用相同的 vLLM worker 插件加载入口。采集插件识别的原始 runner SHA-256 为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。从原始业务镜像出包，已包含旧版静态采集补丁的 runner 会触发版本保护。设置了插件白名单 `VLLM_PLUGINS` 的实例需要把 `xds_hidden_states` 追加到现有名单中。
 
-也可以基于同版本源码重新生成这五个文件。在本项目根目录执行，输入为同时包含 xds 和 vllm 两个 Python 包的父目录，输出为一个新目录。
+若从已安装的 wheel 生成镜像增量，运行以下命令。`PACKAGE_ROOT` 指向包含 `xds`、`vllm_xds_engine` 及对应 dist-info 的目录。生成的六个文件只有四个采集模块、一个引擎插件和一份合并后的入口元数据。正式 wheel 出包使用上面的源码合入方式。
 
 ```bash
-python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-package-overlay
+python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-engine-overlay
 ```
 
-在出包后的镜像中验证 Python 实际加载的模块与 runner 接入点。
+在新镜像的独立进程中检查插件能否启用。检查只加载 Python 类，不加载模型权重。
 
 ```bash
-python3 -B - <<'PYTHON'
-import inspect
-from xds.hs_capture.xds_hs import configure
+VLLM_HS_DIR=. python3 -B - <<'PYTHON'
+from vllm.plugins import load_general_plugins
+load_general_plugins()
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-assert "from xds.hs_capture.xds_hs import configure" in inspect.getsource(GPUModelRunner.load_model)
-print(configure.__module__)
+assert GPUModelRunner.__dict__.get("_xds_hs_patch_installed")
 PYTHON
 ```
 
-236 上的 DeepSeek 两个 Prefill 和一个 Decode 实例均已加载这五个文件，逐文件 SHA-256 一致。一次保留采集标记的 XDS 内部请求产生 7 个分片，导出完整 BF16 样本，形状为 `[51, 4, 5120]`，层号为 `[36, 37, 38, 40]`。同环境普通 HTTP 入口会重新生成请求 ID，开启按标记采集时，该入口的验证请求产生 0 个匹配分片。
+插件已在 GLM Decode 的独立进程中通过 vLLM 插件发现、开关和重复注册检查。GLM Prefill 和 DeepSeek Decode 的独立进程还通过了 CPU 张量选层、原生投机解码层分流、写盘及拼接测试。DeepSeek 测试从取样文件加载该镜像的原始 runner。
+
+旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。新镜像端到端验收需分别检查 Prefill、Decode 分片和最终样本。现场普通 HTTP 入口会重新生成请求 ID，开启按标记采集时需选择能透传该 ID 的入口。
 
 ## 2. 配置业务实例
 

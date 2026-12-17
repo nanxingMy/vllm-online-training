@@ -126,7 +126,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/jobs
 | [console/backend/](console/backend/) | 样本校验、文本解码、审核与清单 API |
 | [console/static/](console/static/) | 页面、图表、推理采集和审核交互 |
 | [tools/](tools/) | 请求级拼接及手工导出 |
-| [deploy/](deploy/) | 镜像构建、runner 补丁、RayCluster dry-run |
+| [deploy/](deploy/) | 镜像增量构建、RayCluster dry-run |
 | [tests/](tests/) | 单元测试、本地 HTTP 联调、浏览器测试和镜像自测 |
 | [docs/](docs/) | 架构、数据格式、历史部署记录及已知限制 |
 

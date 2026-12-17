@@ -1,0 +1,2 @@
+[project.entry-points."vllm.general_plugins"]
+xds_hidden_states = "vllm_xds_engine.hidden_states_patch:register"
