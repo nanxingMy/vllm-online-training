@@ -1,46 +1,55 @@
-import configparser
 import os
+import subprocess
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from xds import prepare_package
-from xds.vllm_xds_engine import hidden_states_patch as plugin
+from xds.vllm_xds.vllm_xds_engine.vllm_xds_engine import hidden_states_patch as plugin
 
 
 class PluginPackageTests(unittest.TestCase):
-    def test_overlay_preserves_entry_points_and_upstream(self):
+    def test_overlay_preserves_registry_and_can_be_rebuilt(self):
+        ray, spawn = prepare_package.REGISTRIES
+        sources = {
+            ray: """GLOBAL_VLLM_PATCH = [
+    "XDSDelegatingParser",
+    "XDSEngineCoreCollectiveRpc",
+]
+
+
+def register_vllm_patches():
+    # 根据环境配置应用补丁
+    manager.apply_from_env("vllm")
+""".encode(),
+            spawn: b"""import os
+
+def _apply_patch_safely(patch_class, name=None):
+    patch_class.apply()
+
+
+def register_subprocess_patches():
+    register_model_patches()
+""",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for pkg in ("xds", "vllm_xds_engine"):
-                (root / pkg).mkdir()
-                (root / pkg / "__init__.py").touch()
-            metadata = Path("vllm_xds_engine-1.dist-info/entry_points.txt")
-            (root / metadata).parent.mkdir()
-            before = (
-                "[xds.backend]\nvllm = engine.backend\n[vllm.general_plugins]\nOther = mods:f\n"
-            )
-            (root / metadata).write_text(before)
-            out = root / "overlay"
-            prepare_package.prepare(root, out)
-            self.assertEqual((root / metadata).read_text(), before)
-            self.assertEqual(len([p for p in out.rglob("*") if p.is_file()]), 6)
-            self.assertFalse((out / "vllm").exists())
-            config = configparser.ConfigParser()
-            config.optionxform = str
-            config.read(out / metadata)
-            self.assertEqual(config["xds.backend"]["vllm"], "engine.backend")
-            self.assertEqual(config["vllm.general_plugins"]["Other"], "mods:f")
-            fragment = prepare_package.HERE / "vllm_xds_engine/entry_points.fragment.toml"
-            wheel_entries = tomllib.loads(fragment.read_text())["project"]["entry-points"]
-            self.assertEqual(
-                config["vllm.general_plugins"]["xds_hidden_states"],
-                wheel_entries["vllm.general_plugins"]["xds_hidden_states"],
-            )
-            generated = (out / metadata).read_bytes()
-            self.assertEqual(prepare_package.overlay(metadata, generated)[metadata], generated)
+            for name, data in sources.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(data)
+            output = root / "overlay"
+            prepare_package.prepare(root, output)
+            files = {p.relative_to(output): p.read_bytes() for p in output.rglob("*.py")}
+            self.assertEqual(len(files), 7)
+            self.assertEqual(prepare_package.overlay(files), files)
+            self.assertIn(b'manager.register("XDSHiddenStates"', files[ray])
+            self.assertIn(b"_apply_patch_safely(XDSHiddenStates)", files[spawn])
+            self.assertEqual((root / ray).read_bytes(), sources[ray])
+            (root / spawn).write_text("incompatible")
+            with self.assertRaises(subprocess.CalledProcessError):
+                prepare_package.prepare(root, root / "incompatible")
+            self.assertFalse((root / "incompatible").exists())
 
     def test_disabled_or_incompatible_plugin(self):
         with patch.object(

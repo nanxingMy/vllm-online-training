@@ -1,0 +1,37 @@
+diff --git a/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py b/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py
+index 4ad9fe9..8f1960c 100644
+--- a/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py
++++ b/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py
+@@ -47,2 +47,3 @@ GLOBAL_VLLM_PATCH = [
+     "XDSDelegatingParser",
++    "XDSHiddenStates",
+     "XDSEngineCoreCollectiveRpc",
+@@ -232,2 +233,5 @@ def register_vllm_patches():
+     # 根据环境配置应用补丁
++    from vllm_xds_patch.patch_registration import XDSHiddenStates
++
++    manager.register("XDSHiddenStates", XDSHiddenStates)
+     manager.apply_from_env("vllm")
+diff --git a/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py b/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py
+index 3ce4025..07cd0cf 100644
+--- a/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py
++++ b/vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py
+@@ -20,2 +20,15 @@ _logger = logging.getLogger("vllm_xds_patch.patch_registration")
+
++class XDSHiddenStates:
++    @staticmethod
++    def apply():
++        if not os.getenv("VLLM_HS_DIR"):
++            return
++        selected = os.environ.get("VLLM_CUSTOM_PATCHES")
++        if selected is not None and "XDSHiddenStates" not in parse_patch_list(selected):
++            return
++        from vllm_xds_engine.hidden_states_patch import register
++
++        register()
++
++
+ def _apply_patch_safely(patch_class, name=None):
+@@ -153 +166,2 @@ def register_subprocess_patches():
+     register_model_patches()
++    _apply_patch_safely(XDSHiddenStates)

@@ -88,7 +88,7 @@ flowchart TD
 | 文件 | 职责与阅读顺序 |
 |---|---|
 | [deploy/build.py](../deploy/build.py) / [Dockerfile](../Dockerfile) | 在原镜像上增加 Python 文件和补丁，继承启动命令 |
-| [hidden_states_patch.py](../xds/vllm_xds_engine/hidden_states_patch.py) | 校验原始 runner 的 SHA256，在进程内为 load_model、execute_model、sample_tokens 接入采集 |
+| [hidden_states_patch.py](../xds/vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py) | 校验原始 runner 的 SHA256，在进程内为 load_model、execute_model、sample_tokens 接入采集 |
 | [xds_hs.py](../xds/hs_capture/xds_hs.py) | configure 开关、Capture 选层与分流、调用 BatchWriter |
 | [assemble.py](../tools/assemble.py) | Web 主机上的严格拼接工具。按完整 worker ID 拼接，遇到额外位置也会拒绝 |
 | [export_request.py](../tools/export_request.py) | 与 assemble.py 配套使用。按 XDS 响应 ID 匹配两侧分片，裁掉超出用量的尾部，校验并导出 |
@@ -97,9 +97,9 @@ flowchart TD
 
 构建时由容器内 Python 解释器定位 vLLM 所在的包目录。关键路径相对于该目录如下。
 
-- `xds/hs_capture/xds_hs.py` 为采集模块，`vllm_xds_engine/hidden_states_patch.py` 为插件入口。
+- `xds/hs_capture/xds_hs.py` 为采集模块，`vllm_xds_engine/hidden_states_patch.py` 由原有 XDS 补丁注册器按需加载。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 运行镜像新增四个采集模块和引擎插件，并更新引擎 wheel 的插件入口元数据。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
+- 运行镜像新增四个采集模块和引擎插件，并更新当前镜像中 XDS 补丁包的 Ray 和 spawn 注册路径。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
 
 ## 3. 启用采集
 

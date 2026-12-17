@@ -9,21 +9,44 @@
 
 ## 1. 直接合入 XDS 出包
 
-在 XDS 源码中只需合入以下三项。位置相对于各自 Python 工程的包根目录。
+以下路径相对于 **XDS 源码仓库根目录**。采集沿用现有的 `xds_patches = vllm_xds_patch:register_patches` 入口。
 
-| 合入位置 | 内容 |
+| XDS 中的目标 | 合入内容 |
 |---|---|
-| `vllm_xds_engine/hidden_states_patch.py` | 复制 [运行时补丁](vllm_xds_engine/hidden_states_patch.py)。在进程启动时检查已安装 runner 的源码摘要和方法，再将三个采集接入点安装到内存中 |
-| `vllm_xds_engine` 的 wheel 构建配置 | 将 [entry points 片段](vllm_xds_engine/entry_points.fragment.toml) 合并到现有构建配置。使用 setuptools 的 `setup.py` 时，把同名分组和入口加到已有 `entry_points`，保留 `xds.backend` |
-| `xds/hs_capture/` | 复制 [四个采集模块](hs_capture/)，随 XDS wheel 安装 |
+| `vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py` | 新增 [运行时补丁](vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py)，保留已安装的原始 vLLM runner |
+| `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py` | 将 `XDSHiddenStates` 加入 Ray 默认补丁列表，并在 `manager.apply_from_env` 前注册 |
+| `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py` | 新增按需导入引擎模块的适配类，spawn worker 在原有模型补丁之后通过 `_apply_patch_safely` 调用它。模型注册子进程沿用原分支 |
+| 可导入为 `xds.hs_capture` 的子包 | 将 [四个采集模块](hs_capture/) 放入已有 `xds` Python 包下的 `hs_capture/` |
+
+[注册补丁](vllm_xds/vllm_xds_patch/register_hidden_states.patch) 包含表中两个现有文件的改动。先在 XDS 源码根目录执行以下命令。示例假定两个仓库并列检出，将 `XDS_PY_PACKAGE` 设为当前分支中生成 `import xds` 的包目录（包含 `__init__.py`）。
+
+```bash
+ADAPTER=../vllm-online-training/xds
+REGISTRATION="$ADAPTER/vllm_xds/vllm_xds_patch/register_hidden_states.patch"
+ENGINE=vllm_xds/vllm_xds_engine/vllm_xds_engine
+
+(
+  set -eu
+  test -f "${XDS_PY_PACKAGE:?请设置 XDS Python 包目录}/__init__.py"
+  test -f "$ENGINE/__init__.py"
+  git apply --check "$REGISTRATION"
+  git apply "$REGISTRATION"
+  cp "$ADAPTER/$ENGINE/hidden_states_patch.py" "$ENGINE/"
+  mkdir -p "$XDS_PY_PACKAGE/hs_capture"
+  cp "$ADAPTER"/hs_capture/*.py "$XDS_PY_PACKAGE/hs_capture/"
+)
+```
+
+按 XDS 原流程重建并安装 `vllm_xds_patch`、`vllm_xds_engine` 和包含 `xds.hs_capture` 的包。若分支曾合入旧的独立入口 `xds_hidden_states`，移除该项后重新出包，确保补丁白名单和黑名单只经现有注册器生效。
 
 ```mermaid
 flowchart LR
     XDS[XDS TaskExecutor] --> P[Prefill worker]
     XDS --> D[Decode worker]
-    P --> E[vLLM general plugins]
+    P --> E[xds_patches]
     D --> E
-    E --> G{VLLM_HS_DIR 已设置}
+    E --> R[Ray PatchManager 或 spawn 注册器]
+    R --> G{VLLM_HS_DIR 已设置}
     G -->|是| H[校验 runner 并在内存中接入采集]
     G -->|否| N[原推理流程]
     H --> L[load_model 配置原生辅助层]
@@ -32,12 +55,12 @@ flowchart LR
     S --> W[TP rank 0 异步写入 spool]
 ```
 
-236 上取样的 DeepSeek 和 GLM Prefill、Decode 使用相同的 vLLM worker 插件加载入口。采集插件识别的原始 runner SHA-256 为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。从原始业务镜像出包，已包含旧版静态采集补丁的 runner 会触发版本保护。设置了插件白名单 `VLLM_PLUGINS` 的实例需要把 `xds_hidden_states` 追加到现有名单中。
+236 上取样的 DeepSeek 和 GLM Prefill、Decode 使用相同的 vLLM worker 插件加载入口。采集插件识别的原始 runner SHA-256 为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。从原始业务镜像出包，已包含旧版静态采集补丁的 runner 会触发版本保护。如设置 `VLLM_PLUGINS`，保留已有入口 `xds_patches`。如显式设置 `VLLM_CUSTOM_PATCHES`，在原名单中追加 `XDSHiddenStates`；`VLLM_PATCH_BLACKLIST` 中的同名项可以禁用采集。
 
-若从已安装的 wheel 生成镜像增量，运行以下命令。`PACKAGE_ROOT` 指向包含 `xds`、`vllm_xds_engine` 及对应 dist-info 的目录。生成的六个文件只有四个采集模块、一个引擎插件和一份合并后的入口元数据。正式 wheel 出包使用上面的源码合入方式。
+从已安装的 wheel 生成镜像增量时，使用对应业务镜像的 Python 包目录，环境中需有 GNU patch。输出含该版本的两个注册文件、引擎模块和四个采集模块。DeepSeek 和 GLM 应分别生成。
 
 ```bash
-python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-engine-overlay
+python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-registry-overlay
 ```
 
 在新镜像的独立进程中检查插件能否启用。检查只加载 Python 类，不加载模型权重。
@@ -51,7 +74,7 @@ assert GPUModelRunner.__dict__.get("_xds_hs_patch_installed")
 PYTHON
 ```
 
-插件已在 GLM Decode 的独立进程中通过 vLLM 插件发现、开关和重复注册检查。GLM Prefill 和 DeepSeek Decode 的独立进程还通过了 CPU 张量选层、原生投机解码层分流、写盘及拼接测试。DeepSeek 测试从取样文件加载该镜像的原始 runner。
+236 的 DeepSeek Prefill 和 GLM Decode 容器已在独立进程中验证此注册补丁的 Ray、spawn 路径，覆盖关闭、名单过滤、原生选层和 CPU 样本导出。DeepSeek 自测使用留存的原始 runner。
 
 旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。新镜像端到端验收需分别检查 Prefill、Decode 分片和最终样本。现场普通 HTTP 入口会重新生成请求 ID，开启按标记采集时需选择能透传该 ID 的入口。
 

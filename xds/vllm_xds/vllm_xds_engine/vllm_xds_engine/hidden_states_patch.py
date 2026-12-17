@@ -130,7 +130,7 @@ def _install():
 
 
 def register():
-    """vllm.general_plugins entry point; called in engine and worker processes."""
+    """Called by the XDS patch registry in participating engine and worker processes."""
     if not os.getenv("VLLM_HS_DIR"):
         return
     try:

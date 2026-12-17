@@ -50,28 +50,36 @@ def main():
     manifest = get(digest)
     cfg = get(manifest["config"]["digest"])
     declare_capture_env(cfg)
+    packaging = runpy.run_path(str(ROOT / "xds/prepare_package.py"))
+    paths = packaging["REGISTRIES"]
     probe = """
+import json
 import sys
+from pathlib import Path
 from importlib.metadata import distribution
 
-dist = distribution("vllm-xds-engine")
-entry, = (p for p in dist.files if p.name == "entry_points.txt")
-print(dist.locate_file(""), entry, sep="\\n", flush=True)
-sys.stdout.buffer.write(dist.locate_file(entry).read_bytes())
+root = Path(distribution("vllm-xds-patch").locate_file(""))
+print(json.dumps([str(root), [(root / name).read_text() for name in sys.argv[1:]]]))
 """
     response = subprocess.check_output(
-        ctr + ["run", "--rm", base, "hs-read-" + uuid.uuid4().hex, "python3", "-B", "-c", probe]
+        ctr
+        + [
+            "run",
+            "--rm",
+            base,
+            "hs-read-" + uuid.uuid4().hex,
+            "python3",
+            "-B",
+            "-c",
+            probe,
+            *map(str, paths),
+        ]
     )
-    location, entry, metadata = response.split(b"\n", 2)
-    root, entry = Path(location.decode()), Path(entry.decode())
-    if (
-        not root.is_absolute()
-        or entry.is_absolute()
-        or ".." in (*root.parts, *entry.parts)
-        or entry.name != "entry_points.txt"
-    ):
-        raise ValueError("Invalid XDS engine package location")
-    files = runpy.run_path(str(ROOT / "xds/prepare_package.py"))["overlay"](entry, metadata)
+    location, sources = json.loads(response)
+    root = Path(location)
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("Invalid XDS package location")
+    files = packaging["overlay"]({p: s.encode() for p, s in zip(paths, sources, strict=True)})
     prefix = root.relative_to(root.anchor)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as layer:

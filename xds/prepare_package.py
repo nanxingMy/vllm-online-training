@@ -1,43 +1,45 @@
-"""Build an installed-package overlay for the XDS hidden states plugin."""
+"""Prepare an overlay for the installed XDS packages in a model image."""
 
 import argparse
-import configparser
-import io
+import subprocess
 import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PLUGIN = Path("vllm_xds_engine/hidden_states_patch.py")
-GROUP = "vllm.general_plugins"
-NAME = "xds_hidden_states"
-ENTRY = "vllm_xds_engine.hidden_states_patch:register"
+ENGINE = Path("vllm_xds_engine/hidden_states_patch.py")
+ENGINE_SOURCE = HERE / "vllm_xds/vllm_xds_engine" / ENGINE
+PATCH = HERE / "vllm_xds/vllm_xds_patch/register_hidden_states.patch"
+REGISTRIES = (
+    Path("vllm_xds_patch/patch/__init__.py"),
+    Path("vllm_xds_patch/patch_registration.py"),
+)
 
 
-def overlay(metadata_path, metadata):
-    """Preserve the wheel's existing entry points, including xds.backend."""
-    entries = configparser.ConfigParser(interpolation=None)
-    entries.optionxform = str
-    entries.read_string(metadata.decode())
-    if not entries.has_section(GROUP):
-        entries.add_section(GROUP)
-    if entries.has_option(GROUP, NAME) and entries[GROUP][NAME] != ENTRY:
-        raise ValueError(f"Conflicting entry point {NAME}")
-    entries[GROUP][NAME] = ENTRY
-    output = io.StringIO()
-    entries.write(output)
-    files = {metadata_path: output.getvalue().encode(), PLUGIN: (HERE / PLUGIN).read_bytes()}
+def overlay(sources):
+    """Patch copies of this image's registries, preserving its existing XDS patches."""
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        for path in REGISTRIES:
+            target = stage / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(sources[path])
+        command = ["patch", "--batch", "--fuzz=0", "-p3", "-i", str(PATCH)]
+        # A source-built image may already have both registration changes.
+        if subprocess.run(
+            [*command, "--dry-run", "--reverse", "--force"], cwd=stage, capture_output=True
+        ).returncode:
+            subprocess.run([*command, "--forward"], cwd=stage, check=True, stdout=subprocess.PIPE)
+        files = {path: (stage / path).read_bytes() for path in REGISTRIES}
+    files[ENGINE] = ENGINE_SOURCE.read_bytes()
     for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
         files[Path("xds/hs_capture") / module] = (HERE / "hs_capture" / module).read_bytes()
     return files
 
 
 def prepare(packages: Path, output: Path) -> None:
-    if not all((packages / name / "__init__.py").is_file() for name in ("xds", "vllm_xds_engine")):
-        raise ValueError("Expected an installed package root containing xds and vllm_xds_engine")
-    (metadata,) = packages.glob("vllm_xds_engine-*.dist-info/entry_points.txt")
     if output.exists():
         raise FileExistsError(output)
-    files = overlay(metadata.relative_to(packages), metadata.read_bytes())
+    files = overlay({path: (packages / path).read_bytes() for path in REGISTRIES})
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "packages"
         for relative, data in files.items():

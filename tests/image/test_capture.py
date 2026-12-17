@@ -1,6 +1,5 @@
 import os
 import tempfile
-from importlib.metadata import entry_points
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -13,6 +12,7 @@ from vllm.models.deepseek_v41.nvidia.model import DeepseekV4Model
 from vllm.models.glm5next.common.model import Glm5NextModel
 from vllm.v1.worker.gpu import model_runner
 from vllm_xds_engine import hidden_states_patch
+from vllm_xds_patch.patch_registration import XDSHiddenStates
 
 from xds.hs_capture.config import CaptureConfig
 from xds.hs_capture.writer import BatchWriter
@@ -51,8 +51,7 @@ def check_queue():
 
 def main():
     check_queue()
-    (ep,) = entry_points(group="vllm.general_plugins", name="xds_hidden_states")
-    register = ep.load()
+    register = XDSHiddenStates.apply
     cls = model_runner.GPUModelRunner
     methods = ("load_model", "execute_model", "sample_tokens")
     original = [getattr(cls, name) for name in methods]
