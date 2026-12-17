@@ -9,6 +9,8 @@
 
 ## 1. 直接合入 XDS 出包
 
+仓库中的 [完整 runner](vllm/v1/worker/gpu/model_runner.py) 已包含 [同目录补丁](vllm/v1/worker/gpu/model_runner.py.patch)。出包时可直接复制完整文件。四个采集模块位于 [hs_capture/](hs_capture/)。
+
 236 上已根据两套 Pod 的原始文件生成相同的 `xds-package-overlay/`。目录内容与 Python 包根目录对齐。
 
 ```text
@@ -40,6 +42,8 @@ assert "from xds.hs_capture.xds_hs import configure" in inspect.getsource(GPUMod
 print(configure.__module__)
 PYTHON
 ```
+
+236 上的 DeepSeek 两个 Prefill 和一个 Decode 实例均已加载这五个文件，逐文件 SHA-256 一致。一次保留采集标记的 XDS 内部请求产生 7 个分片，导出完整 BF16 样本，形状为 `[51, 4, 5120]`，层号为 `[36, 37, 38, 40]`。同环境普通 HTTP 入口会重新生成请求 ID，开启按标记采集时，该入口的验证请求产生 0 个匹配分片。
 
 ## 2. 配置业务实例
 

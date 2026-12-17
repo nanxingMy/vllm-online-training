@@ -27,6 +27,8 @@ def prepare(packages: Path, output: Path) -> None:
         target.write_bytes(source)
         with (HERE / RUNNER.with_suffix(".py.patch")).open("rb") as diff:
             subprocess.run(["patch", "-s", "-F0", "-p1"], cwd=stage, stdin=diff, check=True)
+        if target.read_bytes() != (HERE / RUNNER).read_bytes():
+            raise ValueError("Patched runner differs from the checked-in package file")
         package = stage / "xds/hs_capture"
         package.mkdir(parents=True)
         for module in ("__init__.py", "config.py", "writer.py", "xds_hs.py"):
