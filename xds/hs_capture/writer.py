@@ -40,7 +40,7 @@ class BatchWriter:
         self.cut = replay_start
         self.path = config.root / "spool" / uuid.uuid4().hex
         self.q = queue.Queue()
-        self.lock = threading.Condition()
+        self.lock = threading.Lock()
         self.inflight = 0
         self.closed = False
         self.disabled = False
@@ -54,7 +54,7 @@ class BatchWriter:
     def fail(self, reason):
         self.errors += 1
         self.failures += 1
-        if self.config.overflow == "drop" and self.failures >= self.MAX_FAILURES:
+        if self.failures >= self.MAX_FAILURES:
             self.disabled = True
         if self.failures in (1, self.MAX_FAILURES):
             _log(log.exception, "HS %s step=%d disabled=%s", reason, self.step, self.disabled)
@@ -64,31 +64,17 @@ class BatchWriter:
         with self.lock:
             if self.closed or self.disabled or not self.thread.is_alive():
                 return False
-            if size <= self.config.max_bytes:
-                while (
-                    self.inflight >= self.config.batches or self.used + size > self.config.max_bytes
-                ):
-                    if self.config.overflow == "drop":
-                        break
-                    self.lock.wait()
-                    if self.closed:
-                        return False
-                else:
-                    self.inflight += 1
-                    self.used += size
-                    return True
+            if self.inflight < self.config.batches and self.used + size <= self.config.max_bytes:
+                self.inflight += 1
+                self.used += size
+                return True
             self.dropped += 1
         if self.dropped == 1 or self.dropped % 100 == 0:
             _log(log.warning, "HS capacity exceeded step=%d dropped=%d", self.step, self.dropped)
         return False
 
     def submit(self, ids, states, n, tokens, positions, starts, rejected, lengths, rows=None):
-        if (
-            self.disabled
-            or self.closed
-            or not ids
-            or (self.config.marked_only and not any(map(marked, ids)))
-        ):
+        if self.disabled or self.closed or not ids or not any(map(marked, ids)):
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):
@@ -127,7 +113,6 @@ class BatchWriter:
             self.inflight -= 1
             if self.closed and not self.inflight:
                 self.q.put_nowait(None)
-            self.lock.notify_all()
 
     def write(self):
         while (item := self.q.get()) is not None:
@@ -172,7 +157,7 @@ class BatchWriter:
         for rid, length, a, b, r in zip(ids, lengths, ends, ends[1:], rejected.tolist()):
             if not 0 <= r <= b - a:
                 raise ValueError("Invalid rejected token count")
-            if self.config.marked_only and not marked(rid):
+            if not marked(rid):
                 keep.append((a, b))
                 continue
             selected_ids.append(rid)
@@ -216,12 +201,10 @@ class BatchWriter:
             if self.closed:
                 return
             self.closed = True
-            self.lock.notify_all()
             if not self.inflight:
                 self.q.put_nowait(None)
         # A stalled filesystem or CUDA event must not hold worker shutdown.
-        timeout = self.CLOSE_TIMEOUT if self.config.overflow == "drop" else None
-        self.thread.join(timeout=timeout)
+        self.thread.join(timeout=self.CLOSE_TIMEOUT)
         atexit.unregister(self.close)
         if self.thread.is_alive():
             _log(log.warning, "HS shutdown timeout; remaining batches may be lost")

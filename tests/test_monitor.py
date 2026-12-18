@@ -102,7 +102,7 @@ DCGM_FI_DEV_GPU_UTIL 50
 class IsolationTests(unittest.TestCase):
     def test_mixed_batch(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = CaptureConfig(Path(directory), (1, 2), overflow="drop", marked_only=True)
+            config = CaptureConfig(Path(directory), (1, 2))
             writer = BatchWriter(config, {}, 2)
             key = "chatcmpl-hs_" + "a" * 32 + "-worker"
             ids = ["business", key, "other"]

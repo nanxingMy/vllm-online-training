@@ -141,15 +141,17 @@ ${VLLM_HS_DIR}/
 | layer_ids | [L] | 张量第二维对应的实际层号 |
 | computed_mask | [T,L] | 滑窗重放未计算的层标记为 false |
 
-本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程通过 `VLLM_HS_MAX_BATCHES` 和 `VLLM_HS_MAX_BYTES` 控制在途批数和隐藏张量字节预算，默认 16 和 2147483648。在线配置默认使用 `drop`，即使显式指定 `VLLM_HS_OVERFLOW=block` 也会告警并按 `drop` 处理。队列满或单批超过字节预算时直接跳过该批采集。检查 `saved`、`dropped`、`errors` 以及逐请求校验结果。原始分片无自动清理，需关注容量及小文件数量。
+本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程通过 `VLLM_HS_MAX_BATCHES` 和 `VLLM_HS_MAX_BYTES` 控制在途批数和隐藏张量字节预算，默认 16 和 2147483648。队列满或单批超过字节预算时直接跳过该批采集。检查 `saved`、`dropped`、`errors` 以及逐请求校验结果。原始分片无自动清理，需关注容量及小文件数量。
 
 ## 5. 从一次推理导出样本
 
-在能访问 35 节点的终端发起请求，记录响应的 `id` 和 `usage.total_tokens`。请求头 `model_endpoint` 必填。
+在能访问 35 节点的终端发起请求，记录响应的 `id` 和 `usage.total_tokens`。网关需支持标记请求 ID 透传，响应 ID 应与请求标记一致。
 
 ```bash
+RID="hs_$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 curl --noproxy '*' -sS http://192.168.31.35:31015/xds/v1/chat/completions \
   -H 'Content-Type: application/json' \
+  -H "X-Request-Id: $RID" -H 'X-Hidden-States-Capture: true' \
   -H 'model_endpoint: DeepSeek-V4.1-Flash-1017' \
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"只回复 OK"}],"max_tokens":64,"stream":false}'
 ```

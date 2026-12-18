@@ -21,10 +21,10 @@ from xds.hs_capture.xds_hs import Capture, configure
 
 def check_queue():
     with tempfile.TemporaryDirectory() as d:
-        writer = BatchWriter(CaptureConfig(Path(d), (1,), batches=1, max_bytes=16), {}, 0)
+        writer = BatchWriter(CaptureConfig(Path(d), (1,), batches=12, max_bytes=192), {}, 0)
         for i in range(12):
             writer.submit(
-                [str(i)],
+                [f"hs_{i:032x}"],
                 [torch.ones(1, 4)],
                 1,
                 torch.tensor([i]),
@@ -37,9 +37,7 @@ def check_queue():
         assert (writer.saved, writer.errors, writer.dropped, writer.used) == (12, 0, 0, 0)
         assert len(list(writer.path.glob("*.safetensors"))) == 12
 
-        limited = BatchWriter(
-            CaptureConfig(Path(d), (1,), batches=1, max_bytes=16, overflow="drop"), {}, 0
-        )
+        limited = BatchWriter(CaptureConfig(Path(d), (1,), batches=1, max_bytes=16), {}, 0)
         assert not limited.reserve(17)
         assert limited.reserve(16)
         assert not limited.reserve(1)
@@ -104,8 +102,9 @@ def main():
         pending, draft = c.split(aux, False)
         assert draft[0] is aux[0] and draft[1] is aux[2]
         assert c.split(aux, True)[0] is None
+        prefill_id, decode_id, replay_id = (f"hs_{i:032x}" for i in range(3))
         b = NS(
-            req_ids=["p", "other"],
+            req_ids=[prefill_id, "other"],
             num_tokens=5,
             input_ids=torch.arange(6),
             positions=torch.tensor([0, 1, 2, 0, 1, 0]),
@@ -113,24 +112,24 @@ def main():
             prefill_len_np=[2, 2],
         )
         c.submit(b, pending, torch.tensor([1, 0]))
-        b.req_ids = ["d"]
+        b.req_ids = [decode_id]
         b.num_tokens = 1
         b.query_start_loc = torch.tensor([0, 1])
         b.positions[0] = 2
         b.input_ids[0] = 42
         c.submit(b, pending, torch.tensor([0]))
-        b.req_ids = ["trim"]
+        b.req_ids = [replay_id]
         c.replay.replay_batch = NS(rows=torch.tensor([], dtype=torch.long))
         c.submit(b, pending, torch.tensor([0]))
         c.close()
         assert c.writer.saved == 3 and c.writer.errors == 0
         out = root / "ok.safetensors"
-        assemble(root, ["p", "d"], 3, out)
+        assemble(root, [prefill_id, decode_id], 3, out)
         result = load_file(out)
         assert result["token_ids"].tolist() == [0, 1, 42]
         assert result["hidden_states"].shape == (3, 3, 2)
         assert result["hidden_states"][0, :, 0].tolist() == [8, 16, 26]
-        for req in [["trim", "p"], ["p"], ["p", "other"]]:
+        for req in [[replay_id, prefill_id], [prefill_id], [prefill_id, "other"]]:
             try:
                 assemble(root, req, 3, root / "bad.safetensors")
             except ValueError:

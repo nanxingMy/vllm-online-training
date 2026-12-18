@@ -1,0 +1,31 @@
+--- a/deploy_template/xds_template/k8s/xds-cluster/templates/raycluster-cluster.yaml
++++ b/deploy_template/xds_template/k8s/xds-cluster/templates/raycluster-cluster.yaml
+@@ -557,4 +557,8 @@
+             {{- end }}
+             {{- end }}
++            {{- with $values.hsDataset }}
++            - name: hs-dataset
++              mountPath: {{ required "hsDataset.mountPath is required" .mountPath | quote }}
++            {{- end }}
+             {{- else }}
+             volumeMounts:
+@@ -567,4 +571,8 @@
+               - mountPath: {{ $.Values.global.storage.mountPath }}
+                 name: local-volume
++              {{- with $values.hsDataset }}
++              - name: hs-dataset
++                mountPath: {{ required "hsDataset.mountPath is required" .mountPath | quote }}
++              {{- end }}
+               {{- if $values.ems }}
+               {{- if $values.ems.enable }}
+@@ -1274,4 +1282,10 @@
+           {{- end }}
+         {{- end }}
++        {{- with $values.hsDataset }}
++          - name: hs-dataset
++            hostPath:
++              path: {{ required "hsDataset.hostPath is required" .hostPath | quote }}
++              type: Directory
++        {{- end }}
+         {{- if or $values.podAntiAffinity $values.nodeAffinity (contains "decode" (lower $teGroupValues.name)) }}
+         affinity:

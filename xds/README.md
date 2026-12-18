@@ -91,9 +91,16 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-共享服务应在现有启动配置中显式设置 `VLLM_HS_MARKED_ONLY=1`。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
+采集器始终只保存标记请求，队列满时跳过当前采集批次。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
 
-将配置传给 Prefill 和 Decode 的工作容器。输出目录使用容器内已有的可写位置。
+如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
+
+```bash
+MOUNT_PATCH="$ADAPTER/deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch"
+git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
+```
+
+在部署 values 的 `workerGroups.taskExecutorGroup-card.hsDataset` 下填写 `hostPath` 和 `mountPath`，分别对应宿主机已有的共享目录和容器内的可写目录。`mountPath` 与 `VLLM_HS_DIR` 填同一个值。补丁在 card 模式下给每个 Prefill 和 Decode 追加卷和挂载，保留原有列表。省略 `hsDataset` 即使用原来的挂载。升级旧镜像时先部署新采集代码，再移除旧的请求筛选配置，以免旧 worker 在重启后采集普通请求。
 
 ## 3. 验收与回退
 

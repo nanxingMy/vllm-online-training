@@ -35,7 +35,7 @@ class CaptureIsolationTests(unittest.TestCase):
             use_aux_hidden_state_outputs=True,
         )
         self.batch = SimpleNamespace(
-            req_ids=["req"],
+            req_ids=["hs_" + "1" * 32],
             num_tokens=1,
             input_ids=torch.tensor([9]),
             positions=torch.tensor([0]),
@@ -47,7 +47,6 @@ class CaptureIsolationTests(unittest.TestCase):
             {
                 "VLLM_HS_DIR": str(self.root),
                 "VLLM_HS_LAYERS": "1,4",
-                "VLLM_HS_MARKED_ONLY": "0",
                 "VLLM_HS_MAX_BATCHES": "1",
             },
             clear=True,
@@ -84,17 +83,14 @@ class CaptureIsolationTests(unittest.TestCase):
         self.assertEqual(self.model.aux_hidden_state_layers, (2, 4))
 
     def test_queue_does_not_wait_and_retains_draft_identity(self):
-        os.environ["VLLM_HS_OVERFLOW"] = "block"
         capture = self.capture()
         aux = [torch.ones((1, 2)) * i for i in capture.all_layers]
         pending, draft = capture.split(aux, False)
         self.assertIs(draft[0], aux[1])
         self.assertIs(draft[1], aux[2])
-        self.assertEqual(capture.writer.config.overflow, "drop")
         self.assertTrue(capture.writer.reserve(1))
         try:
-            with patch.object(capture.writer.lock, "wait", side_effect=AssertionError):
-                capture.submit(self.batch, pending, torch.tensor([0]))
+            capture.submit(self.batch, pending, torch.tensor([0]))
             self.assertEqual(capture.writer.dropped, 1)
         finally:
             capture.writer.release(1)

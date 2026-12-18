@@ -33,7 +33,7 @@ class ConfigurationTests(unittest.TestCase):
             )
 
     def test_limits(self):
-        for kwargs in [dict(batches=0), dict(max_bytes=-1), dict(overflow="unknown")]:
+        for kwargs in [dict(batches=0), dict(max_bytes=-1)]:
             with self.assertRaises(ValueError):
                 CaptureConfig(Path.cwd() / "data", (1,), **kwargs)
 

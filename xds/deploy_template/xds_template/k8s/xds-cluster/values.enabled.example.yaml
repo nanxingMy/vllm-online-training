@@ -3,6 +3,9 @@
 # Preserve any extra containerEnv entries from the original values.
 workerGroups:
   taskExecutorGroup-card:
+    hsDataset:
+      hostPath: "${HS_HOST_PATH}"
+      mountPath: "${VLLM_HS_DIR}"
     containerEnv:
       - name: RAY_grpc_client_keepalive_timeout_ms
         value: "30000"
