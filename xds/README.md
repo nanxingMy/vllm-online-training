@@ -54,11 +54,9 @@ flowchart LR
     G -->|否| N[原推理流程]
     H --> L[load_model 配置原生辅助层]
     L --> F[execute_model 分流投机解码和采集层]
-    F --> S{采集模式}
-    S -->|直接采集| A[当前推理批次]
-    S -->|低峰回放| B[仅本轮标记请求的 Prefill 行]
-    A --> W[TP rank 0 提交拷贝]
-    B --> W
+    F --> S{本轮回放的 Prefill 行？}
+    S -->|否| Skip[不复制到采集队列]
+    S -->|是| W[TP rank 0 提交拷贝]
     W --> C[CPU 后台过滤拒绝行并写入 spool]
 ```
 
@@ -83,7 +81,7 @@ PYTHON
 
 236 的 DeepSeek Prefill 和 GLM Decode 容器已在独立进程中验证此注册补丁的 Ray、spawn 路径，覆盖关闭、名单过滤、原生选层和 CPU 样本导出。DeepSeek 自测使用留存的原始 runner。
 
-旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。直接采集按响应 ID 关联 Prefill、Decode 分片。低峰回放只检查本轮 Prefill 分片和完整问答的 Token ID。
+旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。旧版直接采集按响应 ID 关联 Prefill、Decode 分片。低峰回放只检查本轮 Prefill 分片和完整问答的 Token ID。
 
 ## 2. 配置业务实例
 
@@ -98,7 +96,7 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，直接采集期间所有请求均可采集，低峰回放只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
+配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，只有低峰回放可以启用采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
 
 如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
 
@@ -116,7 +114,7 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 | Pod 内的相对路径 | 职责 |
 |---|---|
 | `xds/frontend/frontend_executor.py` | 在注册 `models_router` 后导入 `xds.hs_capture.api.router`，以已有的 `_FE_ROUTE_PREFIX`（`/xds/v1`）注册路由。 |
-| `xds/hs_capture/api.py` | 定义 `/hidden-states` 路由组，处理 `GET /status`、`POST /start`、`POST /stop` 并校验管理令牌。 |
+| `xds/hs_capture/api.py` | 定义 `/hidden-states` 路由组，处理 `GET /status` 和紧急停止 `POST /stop` 并校验管理令牌。 |
 | `xds/hs_capture/control.py` | 前端通过 `capture_status` 发布命令、汇总确认。Prefill 和 Decode Pod 内的 `WorkerControl` 读取命令并回报状态。 |
 | `xds/hs_capture/writer.py` | 写入器根据本地开关决定是否接收新批次，停止时排空已接收的写入。 |
 
@@ -144,13 +142,11 @@ kubectl -n "$NS" create secret generic xds-hs-control --from-file=token=<(openss
 TOKEN=$(kubectl -n "$NS" get secret xds-hs-control -o jsonpath='{.data.token}' | base64 -d)
 API="$XDS_URL/xds/v1/hidden-states"
 curl -sS -H "Authorization: Bearer $TOKEN" "$API/status"
-curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/start"
+# 仅在需要紧急停止时调用
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/stop"
 ```
 
-新 worker 默认关闭。上方 `hidden-states/start` 开启直接采集后，所有普通推理请求在采集窗口内执行的批次均可采集。启停请求幂等，`202` 表示命令已发布。轮询 `status`，确认 `generation` 对应本次命令、`workers` 等于部署的预期 writer 数、`confirmed == workers`，并等待 `enabled` 后再发送目标数据。停止时等待 `disabled`，此时已接收的写入已排空。跨越窗口边界的请求可能只有部分 token。模型进程重启后需重新调用开启接口。状态为 `partial` 时检查 worker 是否替换或失联；缺少配置、控制存储不可用或没有活跃 writer 时接口可返回 `503`。
-
-2026-12-22 在 35 节点的 `pipeline-east4-d2` 实测，10 个前端副本读取到相同状态，8 个 writer 均确认启停。启动后和停止后各发送一个普通请求，均无对应分片。开启期间的普通请求产生 7 个分片，合并为 `[53, 4, 5120]` 的 BF16 样本，层号为 `32,36,38,40`。验收完成后已关闭采集。
+新 worker 默认关闭，只接受低峰回放命令。启动回放和正常停止使用 [Web 回放接口](../README.md#回放接口与状态)。XDS 的紧急停止会撤销采集许可，可能导致当前 Web 任务因控制命令变更而结束。收到 `202` 后轮询 `status`，直至 `state=disabled` 且 `confirmed == workers`，并检查 Web 的 `running=false`。问答记录独立控制。
 
 ## 3. 验收与回退
 

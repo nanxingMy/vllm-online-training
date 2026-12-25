@@ -1,21 +1,19 @@
-# vLLM 在线采集与训练数据管理
+# vLLM Hidden States 低峰回放与训练数据管理
 
-**从线上问答生成训练样本**时，打开 Web「推理采集 → 线上数据与低峰回放」，先「开始记录」，有完整问答后「停止记录」，再「开始低峰回放」。这条流程无需上传 JSONL。回放结束后在「样本库」审核，通过「数据集」导出带 SHA-256 的训练清单。
+**只有 Web 的 `POST /api/replay/start` 可以启动 Hidden States 采集。** 模型启动后，问答记录和回放都默认关闭。记录期间只保存原始输入和回答的 Token ID。回放时，已部署的 Prefill 引擎重新计算完整问答，只有本轮标记请求的 Prefill 行会写入采集队列。
 
-首次使用请先完成 [XDS 接入](xds/README.md) 和 [Web 配置](#启动-web-前端)。已部署的实例可直接查看[操作步骤](#接入和操作)。
+首次部署请按 [XDS 接入](xds/README.md) → [回放服务配置](#回放服务配置) → [启动 Web 前端](#启动-web-前端) 操作。已有服务可直接查看[操作步骤](#接入和操作)、[接口与状态](#回放接口与状态)和[压测结果](#完整性与性能验证)。
 
-| 目标 | 入口 | 采集范围 |
-|---|---|---|
-| 记录问答供稍后回放 | Web「开始记录」或 XDS `/xds/v1/dataset/start` | Decode 或混部引擎记录文本问答的 Token ID |
-| 空闲时生成训练样本 | Web「开始低峰回放」或 `POST /api/replay/start` | 同一部署的 Prefill 引擎重新计算已记录的问答，只采本轮标记请求 |
-| 保留业务请求当次执行的层输出 | [直接采集](#运行时启停) | 开启窗口内的普通请求也会进入采集 |
-| 已有 JSONL，想分段发送新请求 | [Web「开始发送」](console/README.md#推理采集) | Web 通过 HTTP 发送聊天请求，采集当次前向需另行开启直接采集 |
+| 当前准备好的数据 | 在 Web「推理采集」中的操作 |
+|---|---|
+| 还没有数据集 | 点击「开始记录」，等待业务问答完成，再点击「停止记录」 |
+| 已有 JSONL | 先开启记录，再[分段发送](console/README.md#jsonl-分段发送)到绑定的模型实例，发送完成后停止记录 |
+| 共享目录已有 `dataset/*.json` | 直接点击「开始低峰回放」，无需再次发送用户请求 |
+| 已有 `verified/replay_<key>.safetensors` | 在「样本库」审核，再到「数据集」导出带 SHA-256 的训练清单 |
 
-**低峰回放会自动管理 Hidden States 开关。** 如果直接采集已经开启，先在原入口停止并等待 `disabled`。两个模式互斥。
+> **记录范围与性能。** 问答记录覆盖本实例符合条件的请求，包括同一时间的其他业务流量。Token ID 可以还原文本。回放与业务共享 GPU，取消在途回放仍可能影响业务延迟。
 
 ## 从线上问答到低峰回放
-
-这条路径需要 XDS 适配包和 Web 服务。**初始状态下，问答记录和 Hidden States 采集均关闭。** 单独开启「开始记录」仅保存 Token ID。点击「开始低峰回放」后，Web 后端读取指标，通过共享目录派发样本，已有 Prefill 引擎对完整问答额外做一次前向。长输入可能分成多个批次。
 
 ```mermaid
 flowchart TD
@@ -23,13 +21,17 @@ flowchart TD
     D --> User[回答用户]
     D -.记录开关开启.-> Q[有界 CPU 队列]
     Q --> Data[(dataset 问答 Token ID)]
-    Web[Web 后端] --> Load{模型在线且持续空闲}
-    Web -->|读取记录| Data
+    Web[Web 后端] --> Load{业务连续空闲 5 秒且资源达标}
+    Data -->|读取待处理记录| Web
     Load -->|否| Wait[暂停派发] --> Load
     Load -->|是| Job[共享目录中的单条回放任务]
     Data -->|按样本键读取原始 ID| Engine
     Job --> Engine[现有 Prefill 引擎领取并调用 generate]
-    Engine --> Filter[按本轮请求 ID 和 Prefill 行选取指定层]
+    Web -.派发后继续监测并续租.-> Lease{业务到达或保护触发}
+    Engine -.本地检测其他请求.-> Lease
+    Lease -->|是| Cancel[取消本条回放，保留原记录]
+    Cancel --> Load
+    Lease -->|否| Filter[按本轮请求 ID 和 Prefill 行选取指定层]
     Filter --> Spool[(spool 分片)]
     Spool --> Check[Web 校验位置、掩码、张量和原始 Token ID]
     Check --> Verified[(verified 训练候选样本)]
@@ -40,8 +42,8 @@ flowchart TD
 1. 按 [XDS 合入说明](xds/README.md) 安装采集包、管理接口和记录补丁。让 Web 的 `HS_ROOT` 与本实例的 `VLLM_HS_DIR` 指向同一共享目录。每套部署使用独立目录，Web 和引擎使用能互读私有文件的同一服务身份。目录必须支持文件锁、原子重命名和跨机时间同步。
 2. 在 [Web 启动配置](#启动-web-前端) 中设置 `HS_SERVICES`，将 `HS_REPLAY_SERVICE` 设为该目录对应的服务名，例如 `export HS_REPLAY_SERVICE=xds1017`。服务绑定由 Web 进程读取，页面上的普通 JSONL 发送节点选择仅用于其他任务。
 3. 在「推理采集 → 线上数据与低峰回放」点击「开始记录」，等到「记录中」再发请求。点击「停止记录」，等待队列写完，核对记录条数。只记录完整的单候选文本输出，支持流式增量和非流式累计返回。分离部署跳过 Prefill 占位输出。队列满、请求中断或写入失败可能缺样。
-4. 点击「开始低峰回放」。每轮扫描启动时已有的记录，跳过已验证、模型不匹配或超长的样本。仅在所有在线采集端确认回放模式后派发。Web 一次派发一条，任务领取有效期为 5 秒。引擎核对模型、版本目录名和本轮标识，以原始输入 ID 加输出 ID 作为 prompt，使用唯一 cache salt 和 `max_tokens=1`。新增的预测 token 不进入训练样本。
-5. 「停止回放」停止派发，等待已派发任务结束。回放完成或失败后自动关闭本轮采集。重新开启时可重试未通过校验的记录。问答记录有独立开关，回放经过单独的引擎调用，不会生成新的问答记录。
+4. 点击「开始低峰回放」。每轮扫描启动时已有的记录，跳过已有验证文件或模型不匹配的样本。只有配置了 `replay_max_tokens` 才额外按长度筛选，默认不截断问答。仅在所有在线采集端确认回放模式后派发。Web 一次派发一条，任务领取有效期为 5 秒。引擎核对模型、版本目录名和本轮标识，以原始输入 ID 加输出 ID 作为 prompt，使用唯一 cache salt 和 `max_tokens=1`。新增的预测 token 不进入训练样本。
+5. 「停止回放」停止派发、撤销未领取任务，并请求取消在途回放。已完成前向且进入校验的样本仍可完成校验。回放完成或失败后自动关闭本轮采集。重新开启时可重试未通过校验的记录。问答记录有独立开关，回放经过单独的引擎调用，不会生成新的问答记录。
 
 ### 回放服务配置
 
@@ -55,23 +57,64 @@ flowchart TD
     "model": "DeepSeek-V4.1-Flash-1017",
     "headers": {"model_endpoint": "DeepSeek-V4.1-Flash-1017"},
     "replay_instant_metrics": "/xds/v1/instant_metrics",
-    "replay_max_tokens": 4096
+    "metrics": {"url": "https://monitor.example.org/xds1017/load"},
+    "limits": {"memory_pct": 95, "kv_pct": 75, "ttft_ms": 1000, "tpot_ms": 100}
   }
 }
 ```
 
-`replay_instant_metrics` 专供回放，要求实例指标覆盖目标模型。Web 每秒检查一次，要求 Decode 并发与 Prefill 负载 token 数连续 5 秒为 0、Decode 引擎在线、指标有效且不超过 10 秒。省略该字段时使用已有的 [metrics 监测](docs/monitoring.md)，要求空闲且运行、等待请求数均为 0。监测失败时暂停。普通 JSONL 发送仍需配置 `metrics`。引擎记录的模型名与对外名称不同时，在服务条目中设置 `replay_model`。每条总输入默认上限为 4096 个 token，还须满足模型上下文上限。
+**升级时同步更新 Web、XDS 采集包和引擎补丁。** 回放协议 v2 要求所有在线采集 worker 确认支持新协议。旧版 Web 和新版 worker 不应混用。无需改变原始 XDS 启动参数。以上 `metrics` 地址是占位示例，替换成覆盖整个实例的只读[监测服务](docs/monitoring.md)。仅有 `replay_instant_metrics` 时，Web 会拒绝启动回放并返回 HTTP 400。问答记录可单独使用。
+
+### 单机 NVIDIA 实例的本地监测
+
+Web 和所有模型进程位于同一台 NVIDIA 主机，且这些 GPU 全部用于该实例时，可使用仓库的 [本地监测适配器](tools/replay_metrics.py)。Web 端需要能执行 `nvidia-smi`，设置与 Web 相同的 `HS_ROOT` 和 `HS_MODEL`，使用独立进程运行。示例对应两组各 2 个 Prefill DP actor 和一组 4 个 Decode DP actor。
+
+```bash
+# 在仓库根目录另开一个终端，使用与 Web 相同的共享目录和服务模型名
+export HS_ROOT=./hidden-states
+export HS_MODEL=DeepSeek-V4.1-Flash-1017
+.venv/bin/python tools/replay_metrics.py --engines 8 --gpus 8 --port 18765
+```
+
+将服务条目的 `metrics` 设置为 `{"url":"http://127.0.0.1:18765/load"}`，保留 `replay_instant_metrics`。本地适配器只提供业务并发、等待、KV Cache 和显存四项指标，使用时将示例 `limits` 改为 `{"memory_pct":95,"kv_pct":75}`。需要 TTFT、TPOT 自动保护时接入包含相应延迟的外部监测服务。
+
+回放开启期间各 actor 每 0.5 秒将当前请求计数和最近一次调度统计写入 `.hs-control/*.load`，不写入请求内容。适配器要求本轮快照数量与 `--engines` 一致且更新时间在 3 秒内，读取所有 GPU 的最高显存占用率。关闭回放、快照不齐、显卡数不匹配或读取失败时返回 503。首次启动后等到快照齐全才派发。此适配器只在回放期间提供快照。普通 JSONL 发送需要独立于回放开关、持续可用的监测源。多机场景请使用覆盖全部节点的监测源。
+
+### 业务优先与取消机制
+
+1. Web 每秒采样。监测端提供目标模型的 `model`、Unix 秒 `timestamp`、业务 `running`、`waiting`、各卡最大显存占用百分比 `memory_pct` 和各引擎最大 `kv_pct`。业务计数应排除回放，资源利用率包含回放。无法区分时将所有请求计入，可能导致回放自行取消。业务运行、等待均为 0 且指标连续 5 秒达标才派发一条。缺字段、离线、时间戳超前或超过 10 秒均暂停。
+2. 默认显存占用达到 95% 或 KV Cache 达到 75% 时暂停。可在 Web 服务的 `limits` 中按实测余量调整。示例同时要求监测端提供业务 `ttft_ms` 和 `tpot_ms`，达到相应阈值时暂停。未显式配置的延迟指标只有在监测端返回时才按默认阈值检查。这里检查绝对阈值，不会自动推算相对性能下降幅度。
+3. 可选的 `replay_instant_metrics` 额外检查 XDS Decode 引擎在线、并发和 Prefill 负载 token 数为 0、数据新鲜且容量有效。它不提供完整的显存保护。已派发期间 Web 继续检查两类指标，业务到达、指标异常或用户停止时撤销回放租约。Web 异常退出后租约最长 3 秒过期。
+4. Prefill 领取后检查本地引擎有无其他请求，执行期间约每 100 毫秒复查本地请求和租约。取消仅作用于本条回放的生成任务，由当前 vLLM 的 `AsyncLLM.generate` 处理取消并中止其内部请求。控制文件在后台线程读取。已提交的 GPU 内核可能继续执行，监测、共享存储和调度存在延迟，短请求也可能落在采样间隔内。取消不保证零竞争。
+5. 已取消样本保留原记录，不发布到 `verified/`。已写入的分片可能仍在 `spool/`。本轮继续检查下一条，重启回放时可重试。监测持续不正常时等待恢复或手动停止。
+
+引擎记录的模型名与对外名称不同时，在服务条目中设置 `replay_model`。Web 默认按完整的原始问答回放。可选的 `replay_max_tokens` 仅用于跳过超过指定总长度的样本。旧配置中如有此字段，删除后重新加载服务配置即可取消这项筛选。
+
+**生成长度由原请求和模型服务决定。** 记录端读取实际生成的 Token ID，包括以 `length` 结束的回答。回放的 `max_tokens=1` 只控制额外预测的一个 token。完整问答还需预留该 token 的模型上下文空间。
 
 ### 回放接口与状态
 
-| 控制入口 | 动作 |
-|---|---|
-| XDS `/xds/v1/dataset` | 沿用管理 Bearer 令牌，使用 `POST /start`、`POST /stop` 和 `GET /status` 控制记录 |
-| Web `/api/dataset/start`、`/api/dataset/stop` | 使用 JSON 空对象 POST，控制同一批记录端 |
-| Web `/api/replay/start`、`/api/replay/stop`、`/api/replay` | 前两项使用 JSON 空对象 POST，最后一项 GET 查询记录数、本轮验证数和运行状态 |
-| XDS `/xds/v1/hidden-states/start` | 仍用于直接采集。直接采集与回放互斥，低峰回放使用 Web 入口 |
+日常操作使用 Web 接口。所有 Web POST 请求都发送 JSON 空对象 `{}`。两个开关独立，停止回放不会停止问答记录。
 
-Web 的启动和停止回放接口返回 `202` 表示已受理。轮询 `GET /api/replay`，其中 `dataset` 是问答记录状态，`count` 是原始记录总数，`running` 是当前 Web 调度线程状态，`saved` 是本轮新增验证数。用 `message` 区分完成、等待和失败。结束后检查 `running=false` 且 `capture=disabled`，此时 `mode` 仍可能显示上一轮的 `replay`。
+| Web 接口 | 操作 | 如何确认 |
+|---|---|---|
+| `POST /api/dataset/start` | 开始记录问答 | `dataset=enabled` |
+| `POST /api/dataset/stop` | 停止记录并排空队列 | `dataset=disabled`，检查 `count` |
+| `POST /api/replay/start` | 发起一轮低峰回放 | HTTP 202 表示已受理，查看 `message` 判断是否正在等待空闲 |
+| `POST /api/replay/stop` | 停止派发并请求取消在途回放 | 等待 `running=false` 且 `capture=disabled` |
+| `GET /api/replay` | 查询两个开关及本轮进度 | `count` 是原始记录总数，`saved` 是本轮新增验证数 |
+
+`running=true` 只表示 Web 调度线程在运行。`capture=enabled` 表示采集端已准备好。两者都不能证明已执行额外前向。查看 `message`、引擎日志及以下计数判断实际进度。
+
+| 计数 | 含义 | 处理建议 |
+|---|---|---|
+| `skipped` | 模型不匹配或超过可选长度上限 | 核对 `replay_model` 和 `replay_max_tokens` |
+| `cancelled` | 本轮取消的回放 | 原记录保留，空闲后重新启动回放 |
+| `incomplete` | 目标层缺少有效位置 | 检查模型版本、回放补丁和 `computed_mask`，缺行样本不会发布 |
+
+**管理与排障。** Web 的 `GET /api/capture` 和 `POST /api/capture/stop` 用于检查 worker 和紧急停用。XDS 保留 `GET /xds/v1/hidden-states/status` 和 `POST /xds/v1/hidden-states/stop`，问答记录仍可通过 `/xds/v1/dataset/{start,stop,status}` 管理。XDS 接口需要 [Bearer 管理令牌](xds/README.md#kubernetes-xds-管理接口)。常规停止应使用 Web 回放接口，以便调度线程完成清理。
+
+以下命令按阶段执行，每次确认状态后再继续。
 
 ```bash
 ADMIN=http://127.0.0.1:8765
@@ -93,20 +136,45 @@ curl -fsS "$ADMIN/api/replay"
 - `replay/` 用于任务领取和确认，`spool/` 存放分片。混合批次只复制本轮回放的 Prefill 行。Web 对齐原始 Token ID，检查位置连续、所有层有效、数值有限且每行非零。
 - **训练读取 `verified/replay_<key>.safetensors`**。张量排列为 `[完整问答 token 数, 层数, hidden size]`。按下一 token 训练时使用前 N−1 行预测第 2 至 N 个 token。
 
+DeepSeek-V4.1 的 decoder replay 优化可能只计算部分后层的末尾窗口。引擎补丁在各 TP rank 的模型状态初始化后包装 `add_request`，先调用原方法，只有回放标记 `extra_args.hs_replay` 与内部请求 ID 对应时才对该槽位设置 `_keeps_rows_np=True`。普通请求及槽位复用沿用原方法。保留原生分块 Prefill，不开启 `prompt_logprobs`。该适配依赖当前版本的私有字段，其他模型或不兼容版本沿用原生计算。即使原始 Token ID 完整，也应检查 `computed_mask`。缺行时 Web 保留原始记录、累计 `incomplete` 并继续下一条，只有完整样本才写入 `verified/`。
+
 回放通过共享目录交给 Prefill 实例，直接进入该引擎的调度队列，前端 HTTP 限流不覆盖这条路径。新业务可能在回放执行期间到达。空闲条件只能降低竞争概率，实际 TTFT、TPOT 与吞吐变化需在相同负载下测量。
 
-## 如何选择 hidden-states 采集方式
+## 低峰回放与历史方案对比
 
-| 比较项 | 在线直接采集 | 同实例低峰回放 |
+| 比较项 | 旧版直接采集（已移除） | 同实例低峰回放 |
 |---|---|---|
 | 计算与拷贝 | 复用原始前向，Prefill 和 Decode 按批次复制指定层输出 | 先记录 Token ID，稍后额外执行完整 Prefill。相同位置和精度下总字节数接近，通常有更少的拷贝调用 |
 | 业务影响 | 长输入的拷贝可能增加首 token 延迟，逐步拷贝可能影响输出 token 间隔 | 把额外计算移到空闲时段。新请求仍可能与在途回放竞争 Prefill 资源 |
 | 完整性 | 前缀缓存、队列溢出和启停边界可能导致缺行 | 按记录重试，校验每个输入位置。已有同一 key 的验证文件就会跳过，换层重采应使用独立目录并准备对应原始记录 |
 | 训练用途 | 保留业务推理当次执行产生的层表示 | 生成完整问答的逐位置训练样本。Prefill 与 Decode 的计算内核可能产生数值差异 |
 
-**对齐示例。** 若原请求共 53 个 token，当前在线导出器保留 52 行（位置 0–51），因为最后一个生成 token 通常没有再作为模型输入。把全部 53 个 token 送入 Prefill 回放时，可以得到 53 个输入位置的状态。用于下一 token 预测时，应将位置 0–51 的状态与位置 1–52 的 token 对齐，回放额外生成的那个 token 不属于原回答。[请求导出逻辑](tools/export_request.py) · [样本校验逻辑](tools/assemble.py)
+**对齐示例。** 若原请求共 53 个 token，旧版在线导出器保留 52 行（位置 0–51），因为最后一个生成 token 通常没有再作为模型输入。把全部 53 个 token 送入 Prefill 回放时，可以得到 53 个输入位置的状态。用于下一 token 预测时，应将位置 0–51 的状态与位置 1–52 的 token 对齐，回放额外生成的那个 token 不属于原回答。[请求导出逻辑](tools/export_request.py) · [样本校验逻辑](tools/assemble.py)
 
-2026-12-25 在 35 节点的 DeepSeek-V4.1-Flash-1017 上验证低峰回放。共记录 5 条合成问答，包含流式和非流式请求，其中 2 条在完整 2P1D 就绪后采集。5 份 BF16 样本的 Token ID 与原始记录逐项一致，形状为 `[N, 4, 5120]`，层号为 `32,36,38,40`。在等待派发期间停止，未生成新分片，重新开启后仅处理未验证的样本。回放期间另发的普通请求未进入采集分片。两种方案尚无同负载性能对照；评估时可同时记录首 token 延迟、输出 token 间延迟、吞吐，以及每 GPU 小时产出的完整样本数。
+## 完整性与性能验证
+
+以下结果来自 2026-12-25 在 35 节点运行的 v2 镜像。该镜像仍有旧版启动入口，测试使用 Web 回放流程。移除直接采集入口后的代码已通过本地测试，尚未在该节点重新部署。
+
+### 训练样本完整性
+
+**补采测试。** DeepSeek-V4.1-Flash-1017，2P1D、8 张 GPU，镜像标签 `hs-replay-1017-20261225-v2`。此前 100 条原始记录中有 78 条已验证。新版重试其余 22 条，首轮成功 21 条，业务探测请求与最长回放重叠时取消 1 条，空闲后重试成功。按原始清单重新读取全部 100 个文件，合计 96,906 个 token。原始 Token ID、位置、层号、掩码、有限值和非零行检查全部通过。最长样本为 BF16 `[47345, 4, 5120]`，层号为 32、36、38、40。此次检查未与独立参考模型逐值对比。
+
+### 开关对照压测
+
+[下载 Excel 报告，含分批数据及逐请求明细](docs/reports/XDS-AB-20261225.xlsx)。压测使用 `host_25_2026-12-13.jsonl` 的前 100 行，与上面的补采清单不同。并发为 8，分 4 批交替先开、先关，统一使用流式返回并保留原始生成长度参数。
+
+| 场景 | 回放开关 | 业务成功数 | TTFT P50 / P95（ms） | TPOT P50 / P95（ms） | 输出吞吐（token/s） |
+|---|---|---:|---:|---:|---:|
+| 原文件前 100 条 | 关闭 | 95/100 | 938 / 5,479 | 3.35 / 5.23 | 932.5 |
+| 原文件前 100 条 | 开启后等待 | 95/100 | 711 / 4,352 | 3.52 / 5.74 | 922.5 |
+| 32 条重叠补测 | 关闭 | 32/32 | 357 / 2,052 | 2.99 / 4.67 | 613.3 |
+| 32 条重叠补测 | 开启并触发回放 | 32/32 | 916 / 2,223 | 3.23 / 4.85 | 549.4 |
+
+- **等待场景。** 两组均有 5 条请求失败。XDS 的 `prefill_load_token` 持续非零，开启组实际派发 0 次回放。此时吞吐低约 1.1%，无法据此估计额外前向的开销。
+- **重叠场景。** 从每批中选取两组均成功的前 8 条。开启组每批先启动一条 47,345 token 的回放，再发送业务请求。引擎日志确认 4 次重叠，4 次回放均取消。开启组 TTFT P95 高约 8.3%，输出吞吐低约 10.4%。
+- **解释边界。** TTFT 以客户端收到首个非空内容、推理或工具片段的时间估算。TPOT 按首尾片段间隔除以输出 token 数减一估算，排除单 token 和零间隔。吞吐按总输出 token 数除以各批运行时长之和计算。两组实际生成量不同，前缀缓存未清空，单轮结果无法分离回放、输出长度和缓存的影响。
+
+上线前请用目标业务流量复测延迟、吞吐、显存和取消行为，并与隔离环境的参考结果逐层比对。共享实例无法保证零性能损失。
 
 ## 模型侧启动配置
 
@@ -121,29 +189,19 @@ curl -fsS "$ADMIN/api/replay"
   value: "32,36,38,40"
 ```
 
-Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录替换占位符。输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [模型采集配置](docs/capture.md#3-启用采集)。模型启动后默认停止采集。由管理端对本实例调用开启、关闭接口。
+Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录替换占位符。输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [模型采集配置](docs/capture.md#3-启用采集)。模型启动后默认关闭采集，后续由 Web 调度回放。
 
 ### 运行时启停
 
-**本节命令用于在线直接采集，会覆盖采集窗口中的普通业务请求。** 低峰回放请使用[回放接口](#回放接口与状态)。直接采集可选用 [XDS 管理接口](xds/README.md#kubernetes-xds-管理接口) 或下方 Web 接口。
+升级前先通过原入口停止旧任务，等待所有 writer 关闭。同步更新 XDS 前端副本、模型 worker 和 Web，再按[回放接口与状态](#回放接口与状态)操作。新版已移除 XDS 和 Web 的直接采集启动入口，worker 也会忽略旧版直接采集命令。
 
-Web 管理端的 `HS_ROOT` 和模型 Pod 的 `VLLM_HS_DIR` 必须指向同一份可读写共享存储，每个独立部署使用独立目录。先更新所有模型 worker 的采集包和 Web 管理端。管理端和 worker 需有权在同一控制目录中创建、读取文件并原子重命名，跨主机使用同步时钟。启动 Web 的命令见下节。
-
-在管理端调用以下接口。先查询 `workers` 是否等于预期的 TP 组数。每个参与采集的 TP 组由 rank 0 注册一个 writer，带数据并行的部署可能在一个 Pod 内注册多个 writer。
-
-```bash
-ADMIN=http://127.0.0.1:8765
-curl -sS "$ADMIN/api/capture"
-curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "$ADMIN/api/capture/start"
-curl -sS "$ADMIN/api/capture"
-# 完成采集后关闭
-curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "$ADMIN/api/capture/stop"
-curl -sS "$ADMIN/api/capture"
-```
-
-Web 直接采集接口短暂等待 worker 确认。`202` 表示命令已发布，仍需轮询。并发下命令被另一次操作取代时返回 `409`。等待 `state=enabled` 再发送需要完整采集的请求。开启期间包含普通业务请求。停止时各 worker 停止接收新批次，已入队分片写完后确认 `disabled`。启停以推理批次为边界，跨越切换边界的请求可能只有部分位置，导出工具会拒绝不完整样本。管理接口沿用控制台的回环地址和 JSON POST 约束，只对受信任的操作者开放。
-
-每个新启动的 writer 初始关闭。滚动更新后出现 `partial` 时，核对实例已就绪，再调用开启接口覆盖当前全部 writer。`unavailable` 表示没有可用的确认结果。状态中的 `confirmed` 和 `workers` 分别表示已确认数和在线数。控制信息保存在共享目录的 `.hs-control/`，worker 在后台读取。控制存储失联时本地许可会过期。关闭期间仍可能存在模型辅助输出层的前向开销。
+| 现象 | 检查项 |
+|---|---|
+| 启动回放返回 HTTP 400 | 确认 `HS_REPLAY_SERVICE` 匹配服务名，并配置 `metrics` |
+| 返回 HTTP 409 | 检查重复启动、共享目录锁、目录权限和采集 worker 协议版本 |
+| 持续等待空闲 | 检查监测时间戳、资源阈值及 XDS 的 `current_parallelism`、`prefill_load_token`，两项都需要归零 |
+| `partial` 或 `unavailable` | 查看 `GET /api/capture`，核对共享挂载、worker 心跳、`workers` 和 `confirmed`。每个 TP 组由 rank 0 注册一个 writer |
+| 已关闭但模型仍有额外开销 | 关闭会停止新采集并排空已入队写入。模型启动时配置的辅助输出层仍可能增加前向开销 |
 
 ## 启动 Web 前端
 
@@ -219,7 +277,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/replay
 
 ### 4. 发起采集
 
-- **线上问答**按[记录与回放步骤](#接入和操作)执行。回放用 `replay_instant_metrics` 时，普通发送列表的 `unknown` 可能仅表示缺少 JSONL 发送专用的 `metrics`。回放进度见 `/api/replay`。
+- **线上问答**按[记录与回放步骤](#接入和操作)执行。回放进度见 `/api/replay`。
 - **已有 JSONL** 时参考 [普通发送配置](examples/services.json)，设置 [metrics](docs/monitoring.md)，在「推理采集」导入 [JSONL 原始数据](console/README.md#推理采集)，选择服务和起止序号后点击「开始发送」。普通发送任务见 `/api/jobs`。
 
 ## 目录

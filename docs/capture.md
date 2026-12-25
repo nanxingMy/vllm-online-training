@@ -2,7 +2,7 @@
 
 > **版本说明**　35 节点历史部署的旧版在队列满时会丢批，历史测试中 10 次请求只有 4 条通过完整性校验。在线采集优先保障推理，队列满时丢弃采集批次。尚未替换线上镜像或重新测量 GPU 吞吐。镜像增量包由 `deploy/build.py` 生成。
 
-本项目在 XDS 的 vLLM 0.34.0 镜像中接入模型原生 `aux_hidden_states`。调用方沿用原来的聊天接口。Prefill 和 Decode 各自在推理过程中写出按批次划分的 safetensors 文件。需要完整请求样本时，使用响应中的 `id` 和 `usage.total_tokens` 单独导出。
+当前版本仅在[低峰回放](../README.md#从线上问答到低峰回放)时采集 Hidden States。问答记录保存原始 Token ID，回放任务在 Prefill 重新计算完整问答，Web 校验后写入 `verified/`。普通推理和 Decode 行不进入 Hidden States 分片。
 
 ## 模块边界与开发检查
 
@@ -74,7 +74,9 @@ flowchart TD
     Forward -->|"主输出"| Sample["sample_tokens · 采样与拒绝判定"]
     Sample -->|"num_rejected"| Submit["Capture.submit"]
     Pending --> Submit
-    Submit --> Capacity{"队列和字节预算充足？"}
+    Submit --> Filter{本轮回放 Prefill 行？}
+    Filter -->|否| Skip[跳过]
+    Filter -->|是| Capacity{"队列和字节预算充足？"}
     Capacity -->|"队列满或单批超限"| Drop["丢弃本批 · dropped 加一"]
     Capacity -->|"是"| Copy["异步复制到 pinned CPU 内存<br/>记录 CUDA Event"]
     Copy --> Queue["有界队列"]
@@ -113,7 +115,7 @@ XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和
 
 采集代码随 XDS 包交付。将输出目录设置为工作容器已有的可写目录。Web 端拼接样本时需要能读取同一份数据。直接合入源码的步骤见 [XDS 出包说明](../xds/README.md)。
 
-- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。传入可写目录后默认关闭，通过 [XDS 启停接口](../xds/README.md#kubernetes-xds-管理接口) 或控制台管理接口控制。各实例和 TP rank 的层配置应一致。
+- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。传入可写目录后默认关闭，通过 [Web 回放接口](../README.md#回放接口与状态) 控制。各实例和 TP rank 的层配置应一致。
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
 
 在线采集优先保留推理结果。采集失败或队列已满时，分片可能不完整。连续 3 次写入或拷贝失败后停用当前写入器，退出时最多等待后台写入 1 秒。只将通过完整性校验的样本交给训练。详见[故障隔离边界](../xds/README.md#4-故障隔离边界)。
@@ -127,7 +129,7 @@ ${VLLM_HS_DIR}/
 └── warmup/<worker UUID>/...                       本次部署手工归档的预热文件
 ```
 
-每次初始化采集器都会创建新 UUID。一个目录不能永久对应某张 GPU 或某个工作组。重启后新的预热请求可能出现在 spool 中，当前实现不会自动归档。不要按文件先后顺序直接拼接不同 worker 的数据。
+每次初始化采集器都会创建新 UUID。一个目录不能永久对应某张 GPU 或某个工作组。重启后需要重新发起回放。不要按文件先后顺序直接拼接不同 worker 的数据。
 
 原始格式为 `xds-hs-1`。B 表示请求数，T 表示本批保留的 token 行数，L 表示层数，H 表示隐藏维度。
 
@@ -143,16 +145,9 @@ ${VLLM_HS_DIR}/
 
 本次每行隐藏张量占用 4 × 5120 × 2 = 40 KiB。每个写入进程通过 `VLLM_HS_MAX_BATCHES` 和 `VLLM_HS_MAX_BYTES` 控制在途批数和隐藏张量字节预算，默认 16 和 2147483648。队列满或单批超过字节预算时直接跳过该批采集。检查 `saved`、`dropped`、`errors` 以及逐请求校验结果。原始分片无自动清理，需关注容量及小文件数量。
 
-## 5. 从一次推理导出样本
+## 5. 旧版分片的手工导出
 
-将 `XDS_URL` 设为实例的服务地址。确认管理接口返回 `enabled` 后发送普通请求，记录响应的 `id` 和 `usage.total_tokens`，用于关联和导出同一请求的分片。
-
-```bash
-curl --noproxy '*' -sS "$XDS_URL/xds/v1/chat/completions" \
-  -H 'Content-Type: application/json' \
-  -H 'model_endpoint: DeepSeek-V4.1-Flash-1017' \
-  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"只回复 OK"}],"max_tokens":64,"stream":false}'
-```
+以下仅用于历史版本留下的分片。新版样本由 Web 自动校验并导出，请按[当前流程](../README.md#回放接口与状态)操作。
 
 以下示例使用首次验证时的参数。该请求的原始分片已清理，完整样本仍可直接读取。重新导出时请在 35 节点将 `RID` 和 `TOTAL` 替换为新请求的响应 ID 和总 token 数。脚本读取整个 spool，重复导出同一 ID 会原子替换同名文件。
 

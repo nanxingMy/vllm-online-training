@@ -89,12 +89,12 @@ for item in manifest["samples"]:
 
 单进程部署。Web 服务直接发送非流式 HTTP POST，不执行 SSH 命令。重启后未结束的任务标记为中断，不自动重发。不同入口可同时分配不同分段，允许重叠。每个入口一次只接受一个任务。
 
-任务发送结束后，Web 主机扫描 `HS_ROOT/spool`，按 XDS 响应 ID 与 `usage.total_tokens - 1` 进行拼接。未完成时等待两秒再扫描一次。通过校验的文件写入 `HS_ROOT/verified`，已有同名文件跳过并计入未采集。任务报告分别统计推理成功、请求失败、采集成功与缺失。晚到分片可凭请求明细中的 rid 和 total 重新[手工导出](../docs/capture.md)。训练数据集只能由审核通过的样本生成。
+普通发送只发起推理请求。需要训练样本时，先开启问答记录，发送完成后停止记录，再执行[低峰回放](../README.md#回放接口与状态)。回放结果请查看 `GET /api/replay` 和 `verified/`。发送任务按响应 ID 统计的采集数仅适用于旧版分片。
 
 | 接口 | 功能 |
 |---|---|
 | GET /api/capture | 查询本实例在线 writer 数和确认状态 |
-| POST /api/capture/start、POST /api/capture/stop | JSON 空对象，按批次启停模型侧采集，详见[调用示例](../README.md#运行时启停) |
+| POST /api/capture/stop | 紧急停用采集，正常停止请调用 `POST /api/replay/stop` |
 | POST /api/services/reload | 重新读取 Web 主机的 HS_SERVICES 文件 |
 | POST /api/inputs | multipart 字段 file 导入 JSONL |
 | GET /api/inputs | 原始输入列表 |
