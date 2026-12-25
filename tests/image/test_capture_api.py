@@ -24,10 +24,18 @@ class CaptureRouterTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(os.environ, {"VLLM_HS_DIR": tmp, "XDS_HS_CONTROL_TOKEN": "test-only"}),
         ):
-            self.assertEqual(api.post(path + "/start").status_code, 401)
+            self.assertEqual(api.post(path + "/start").status_code, 404)
+            self.assertEqual(api.post(path + "/start", headers=headers).status_code, 404)
+            self.assertNotIn(path + "/start", app.openapi()["paths"])
+            self.assertEqual(api.post(path + "/stop").status_code, 401)
+            self.assertEqual(api.get(path + "/status").status_code, 401)
+            self.assertEqual(api.post("/xds/v1/dataset/start").status_code, 401)
             self.assertFalse((Path(tmp) / ".hs-control").exists())
+            self.assertEqual(api.get(path + "/status", headers=headers).status_code, 503)
+            self.assertEqual(api.post(path + "/stop", headers=headers).status_code, 503)
+            path = "/xds/v1/dataset"
             self.assertEqual(api.post(path + "/start", headers=headers).status_code, 503)
-            worker = Path(tmp, ".hs-control", "one.worker")
+            worker = Path(tmp, ".hs-control", "dataset", "one.worker")
             worker.write_text('{"failed":false,"enabled":false,"generation":""}')
             self.assertEqual(api.get(path + "/status", headers=headers).json()["state"], "disabled")
             start = api.post(path + "/start", headers=headers)

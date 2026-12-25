@@ -44,14 +44,14 @@ def create_app(*, root=None, state=None, profiles=None):
     @app.before_request
     def guard():
         if (
-            request.method == "POST"
+            request.endpoint is not None
+            and request.method == "POST"
             and request.endpoint != "upload_inputs"
             and not isinstance(request.get_json(), dict)
         ):
             abort(400)
 
     @app.get("/api/capture", defaults={"enable": None})
-    @app.post("/api/capture/start", defaults={"enable": True})
     @app.post("/api/capture/stop", defaults={"enable": False})
     def capture(enable):
         try:

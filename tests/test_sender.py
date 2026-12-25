@@ -187,7 +187,7 @@ class SenderTests(unittest.TestCase):
             self.wait_status("done")
             self.assertEqual(self.received, ["two", "three"])
             self.assertEqual(self.payloads[0]["max_tokens"], 12)
-            self.assertEqual(self.headers[0]["X-Hidden-States-Capture"], "true")
+            self.assertNotIn("X-Hidden-States-Capture", self.headers[0])
             self.assertRegex(self.headers[0]["X-Request-Id"], r"^hs_[0-9a-f]{32}$")
             self.assertEqual(self.client.get("/api/inputs").json[0]["sent"], 2)
 

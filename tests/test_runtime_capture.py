@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -9,6 +10,7 @@ from safetensors import safe_open
 
 from console.backend import create_app
 from hs_capture.config import CaptureConfig
+from hs_capture.control import capture_status
 from hs_capture.writer import BatchWriter
 
 
@@ -39,9 +41,10 @@ class CaptureApiTests(unittest.TestCase):
                     torch.tensor([0, 1]),
                     torch.tensor([0]),
                     [1],
+                    prefix=writer.control.replay_prefix,
                 )
 
-            self.assertEqual(api.post("/api/capture/start", json={}).status_code, 503)
+            self.assertEqual(api.post("/api/capture/start", json={}).status_code, 404)
             writers = [BatchWriter(CaptureConfig(root, (1,)), {}, 0) for _ in range(2)]
             try:
                 wait_for(lambda: status()["workers"] == 2)
@@ -51,13 +54,35 @@ class CaptureApiTests(unittest.TestCase):
                 self.assertEqual(writers[0].step, 0)
                 self.assertFalse((root / "spool").exists())
 
-                first = api.post("/api/capture/start", json={}).json
-                wait_for(lambda: status()["state"] == "enabled")
-                self.assertEqual(
-                    api.post("/api/capture/start", json={}).json["generation"], first["generation"]
+                legacy = root / ".hs-control" / "command.json"
+                legacy.write_text(
+                    json.dumps(
+                        dict(
+                            enabled=True,
+                            mode="direct",
+                            generation="a" * 32,
+                            targets=[w.control.identity for w in writers],
+                        )
+                    )
+                )
+                wait_for(
+                    lambda: status()["generation"] == "a" * 32 and status()["state"] == "disabled"
                 )
                 for w in writers:
+                    self.assertFalse(w.control.enabled)
+                self.assertEqual(api.post("/api/capture/start").status_code, 404)
+                with self.assertRaises(ValueError):
+                    capture_status(root, True, mode="direct")
+                first = capture_status(root, True, mode="replay")
+                wait_for(lambda: status()["state"] == "enabled")
+                self.assertEqual(
+                    capture_status(root, True, mode="replay")["generation"], first["generation"]
+                )
+                rid = writers[0].control.replay_prefix + "b" * 32
+                for w in writers:
                     submit(w, "ordinary-id")
+                    self.assertEqual(w.step, 0)
+                    submit(w, rid)
 
                 replacement = BatchWriter(CaptureConfig(root, (1,)), {}, 0)
                 writers.append(replacement)
@@ -65,7 +90,7 @@ class CaptureApiTests(unittest.TestCase):
                 submit(replacement, "ordinary-id")
                 self.assertEqual(replacement.step, 0)
                 # Hold one reservation as if a previous async write were still in flight.
-                self.assertTrue(writers[0].reserve(1))
+                self.assertTrue(writers[0].reserve(1, writers[0].control.replay_prefix))
                 try:
                     stop = api.post("/api/capture/stop", json={})
                     self.assertEqual(stop.status_code, 202)
@@ -82,7 +107,7 @@ class CaptureApiTests(unittest.TestCase):
                 self.assertEqual([w.saved for w in writers], [1, 1, 0])
                 for shard in (root / "spool").glob("*/*.safetensors"):
                     with safe_open(shard, framework="pt") as f:
-                        self.assertEqual(f.metadata()["request_ids"], '["ordinary-id"]')
+                        self.assertEqual(f.metadata()["request_ids"], json.dumps([rid]))
             finally:
                 for w in writers:
                     w.close()

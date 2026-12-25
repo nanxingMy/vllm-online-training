@@ -66,10 +66,8 @@ class BatchWriter:
                 self.closed
                 or self.disabled
                 or not self.control.enabled
-                or (
-                    isinstance(self.control.replay_prefix, str)
-                    and self.control.replay_prefix != prefix
-                )
+                or not prefix
+                or self.control.replay_prefix != prefix
                 or not self.thread.is_alive()
             ):
                 return False
@@ -97,7 +95,15 @@ class BatchWriter:
         row_offset=0,
         prefix="",
     ):
-        if self.disabled or self.closed or not ids or not self.control.enabled:
+        if (
+            self.disabled
+            or self.closed
+            or not self.control.enabled
+            or not prefix
+            or self.control.replay_prefix != prefix
+            or len(ids) != 1
+            or not ids[0].startswith(prefix)
+        ):
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):

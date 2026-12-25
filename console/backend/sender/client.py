@@ -75,7 +75,6 @@ def call(service, body=None, *, path=None, monitor=False, text=False):
                 headers=headers,
             )
         else:
-            headers["X-Hidden-States-Capture"] = "true"
             headers["X-Request-Id"] = "hs_" + uuid.uuid4().hex
             if service.get("request_id_body") is True:
                 body["request_id"] = headers["X-Request-Id"]

@@ -78,6 +78,16 @@ def _capture_hooks(s):
             finally:
                 del states""",
     )
+    before(
+        "        self.decode_query_len = (",
+        """
+        if self._hs is not None:
+            try:
+                from xds.hs_capture.xds_hs import enable_replay_rows
+                enable_replay_rows(self.model_state)
+            except Exception:
+                pass""",
+    )
     return s
 
 

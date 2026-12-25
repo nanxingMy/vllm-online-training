@@ -106,7 +106,9 @@ class IsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = CaptureConfig(Path(directory), (1, 2))
             writer = BatchWriter(config, {}, 2)
-            key = "chatcmpl-hs_" + "a" * 32 + "-worker"
+            prefix = "hsr_" + "a" * 32 + "_"
+            control.return_value.replay_prefix = prefix
+            key = prefix + "b" * 32 + "-worker"
             ids = ["business", key, "other"]
             values = torch.arange(1, 8)
             writer.submit(
@@ -119,18 +121,29 @@ class IsolationTests(unittest.TestCase):
                 torch.tensor([0, 1, 0]),
                 [2, 3, 2],
                 torch.tensor([2, 3]),
+                prefix=prefix,
+            )
+            self.assertEqual(writer.step, 0)
+            selected = values[2:5]
+            writer.submit(
+                [key],
+                [selected[:, None], selected[:, None]],
+                3,
+                selected,
+                torch.tensor([0, 1, 2]),
+                torch.tensor([0, 3]),
+                torch.tensor([1]),
+                [3],
+                torch.tensor([1, 2]),
+                row_offset=2,
+                prefix=prefix,
             )
             writer.close()
             self.assertEqual(writer.saved, 1)
             with safe_open(next(writer.path.glob("*.safetensors")), framework="pt") as f:
-                self.assertEqual(json.loads(f.metadata()["request_ids"]), ids)
-                self.assertEqual(f.get_tensor("token_ids").tolist(), [1, 2, 3, 4, 6, 7])
-                self.assertEqual(
-                    f.get_tensor("hidden_states")[:, 0, 0].tolist(), [1, 2, 3, 4, 6, 7]
-                )
-                self.assertEqual(f.get_tensor("offsets").tolist(), [0, 2, 4, 6])
-                self.assertEqual(f.get_tensor("prefill_lengths").tolist(), [2, 3, 2])
-                self.assertEqual(
-                    f.get_tensor("computed_mask")[:, 1].tolist(),
-                    [False, False, True, True, False, False],
-                )
+                self.assertEqual(json.loads(f.metadata()["request_ids"]), [key])
+                self.assertEqual(f.get_tensor("token_ids").tolist(), [3, 4])
+                self.assertEqual(f.get_tensor("hidden_states")[:, 0, 0].tolist(), [3, 4])
+                self.assertEqual(f.get_tensor("offsets").tolist(), [0, 2])
+                self.assertEqual(f.get_tensor("prefill_lengths").tolist(), [3])
+                self.assertEqual(f.get_tensor("computed_mask")[:, 1].tolist(), [True, False])

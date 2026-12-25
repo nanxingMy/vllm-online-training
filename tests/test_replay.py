@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import queue
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12,13 +14,14 @@ import torch
 from safetensors import safe_open
 
 from console.backend import create_app
-from console.backend.sender.replay import idle, verify
+from console.backend.sender.replay import Replay, idle, verify
 from hs_capture.config import CaptureConfig
 from hs_capture.control import capture_status
 from hs_capture.dataset import DatasetWriter
 from hs_capture.replay import claim
 from hs_capture.writer import BatchWriter
 from hs_capture.xds_hs import Capture
+from tools.assemble import IncompleteLayerCoverage
 
 
 class ReplayTests(unittest.TestCase):
@@ -26,6 +29,52 @@ class ReplayTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_full_length_record_and_optional_replay_limit(self):
+        writer = DatasetWriter.__new__(DatasetWriter)
+        writer.lock = threading.Lock()
+        writer.inflight = 0
+        writer.queue = queue.Queue(maxsize=1)
+        writer.control = SimpleNamespace(enabled=True)
+        writer.model = "model"
+        writer.version = "v1"
+        prompt = [1] * 131072
+        writer.submit("request", prompt, [2], "stop")
+        record = writer.queue.get_nowait()
+        directory = self.root / "dataset"
+        directory.mkdir()
+        (directory / ("a" * 32 + ".json")).write_text(json.dumps(record))
+        for limit, expected in ((None, 1), (4096, 0), (131073, 1)):
+            replay = Replay(self.root)
+            monitor = SimpleNamespace(service={"model": "model"})
+            if limit is not None:
+                monitor.service["replay_max_tokens"] = limit
+            with (
+                patch.object(replay, "admit", return_value=True),
+                patch.object(replay, "dispatch", return_value=True) as dispatch,
+                patch("console.backend.sender.replay.capture_status"),
+            ):
+                replay.run(monitor, "test", Mock())
+            self.assertEqual(replay.saved, expected)
+            self.assertEqual(replay.skipped, 1 - expected)
+            if expected:
+                dispatch.assert_called_once_with("a" * 32, prompt + [2], "test", monitor)
+
+    def test_incomplete_layers_do_not_block_next_sample(self):
+        directory = self.root / "dataset"
+        directory.mkdir()
+        for key in ("a", "b"):
+            (directory / (key * 32 + ".json")).write_text(
+                json.dumps(dict(model="model", prompt_token_ids=[1], output_token_ids=[2]))
+            )
+        replay = Replay(self.root)
+        with (
+            patch.object(replay, "admit", return_value=True),
+            patch.object(replay, "dispatch", side_effect=[IncompleteLayerCoverage(), True]),
+            patch("console.backend.sender.replay.capture_status"),
+        ):
+            replay.run(SimpleNamespace(service={"model": "model"}), "test", Mock())
+        self.assertEqual((replay.incomplete, replay.saved, replay.skipped), (1, 1, 0))
 
     def test_delta_and_cumulative_record_only_final(self):
         writer = DatasetWriter.__new__(DatasetWriter)
@@ -56,7 +105,7 @@ class ReplayTests(unittest.TestCase):
         capture_status(self.root)
         directory = self.root / ".hs-control"
         (directory / "one.worker").write_text(
-            json.dumps(dict(enabled=False, generation="", failed=False, replay_capable=True))
+            json.dumps(dict(enabled=False, generation="", failed=False, replay_protocol=2))
         )
         control = capture_status(self.root, True, mode="replay")
         with self.assertRaises(ValueError):
@@ -64,7 +113,11 @@ class ReplayTests(unittest.TestCase):
         replay = self.root / "replay"
         replay.mkdir()
         job = dict(
-            key=key, generation=control["generation"], attempt="b" * 32, expires=time.time() + 4
+            protocol=2,
+            key=key,
+            generation=control["generation"],
+            attempt="b" * 32,
+            expires=time.time() + 4,
         )
         (replay / "pending.json").write_text(json.dumps(job))
         self.assertEqual(claim(self.root, "m", "v"), (job, [1, 2]))
@@ -115,7 +168,10 @@ class ReplayTests(unittest.TestCase):
             json.dumps(
                 {
                     "node": dict(
-                        model="m", url="http://localhost/chat", replay_instant_metrics="/load"
+                        model="m",
+                        url="http://localhost/chat",
+                        metrics="/resources",
+                        replay_instant_metrics="/load",
                     )
                 }
             )
@@ -152,7 +208,10 @@ class ReplayTests(unittest.TestCase):
             self.assertFalse((self.root / "spool").exists())
 
     def test_native_metrics_fail_closed(self):
-        monitor = SimpleNamespace(service={"replay_instant_metrics": "/metrics"})
+        monitor = Mock(service={"replay_instant_metrics": "/metrics"})
+        monitor.sample.return_value = SimpleNamespace(
+            level="idle", values=dict(waiting=0, running=0, memory_pct=60, kv_pct=10)
+        )
         now = time.time()
         data = dict(
             current_parallelism=0,
@@ -165,7 +224,6 @@ class ReplayTests(unittest.TestCase):
             decode_engines=[{"stale": False}],
         )
         with (
-            patch("console.backend.sender.replay.available", return_value=True),
             patch("console.backend.sender.replay.call", return_value=data),
         ):
             self.assertTrue(idle(monitor))

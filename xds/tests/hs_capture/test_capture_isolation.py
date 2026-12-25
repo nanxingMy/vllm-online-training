@@ -35,7 +35,9 @@ class CaptureIsolationTests(unittest.TestCase):
             use_aux_hidden_state_outputs=True,
         )
         self.batch = SimpleNamespace(
-            req_ids=["hs_" + "1" * 32],
+            req_ids=["hsr_test_" + "1" * 32],
+            is_prefilling_np=[True],
+            query_start_loc_np=[0, 1],
             num_tokens=1,
             input_ids=torch.tensor([9]),
             positions=torch.tensor([0]),
@@ -53,7 +55,9 @@ class CaptureIsolationTests(unittest.TestCase):
         )
         # Exercise data-path faults with capture active, independently of the HTTP switch.
         control = patch("hs_capture.writer.WorkerControl")
-        control.start().return_value.enabled = True
+        mock = control.start().return_value
+        mock.enabled = True
+        mock.replay_prefix = "hsr_test_"
         self.addCleanup(control.stop)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -92,7 +96,7 @@ class CaptureIsolationTests(unittest.TestCase):
         pending, draft = capture.split(aux, False)
         self.assertIs(draft[0], aux[1])
         self.assertIs(draft[1], aux[2])
-        self.assertTrue(capture.writer.reserve(1))
+        self.assertTrue(capture.writer.reserve(1, "hsr_test_"))
         try:
             capture.submit(self.batch, pending, torch.tensor([0]))
             self.assertEqual(capture.writer.dropped, 1)

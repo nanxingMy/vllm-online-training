@@ -248,6 +248,10 @@ async function refreshReplay() {
       state.saved +
       " 条 · 跳过 " +
       state.skipped +
+      " 条 · 层数据不完整 " +
+      (state.incomplete || 0) +
+      " 条 · 已取消 " +
+      (state.cancelled || 0) +
       " 条";
     $("replayStart").disabled = state.running || !state.node;
     $("replayStop").disabled = !state.running;

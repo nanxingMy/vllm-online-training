@@ -28,7 +28,7 @@ def enable(writer):
         if time.monotonic() >= deadline:
             raise AssertionError("writer did not register")
         time.sleep(0.05)
-    capture_status(root, True)
+    capture_status(root, True, mode="replay")
     while not writer.control.enabled:
         if time.monotonic() >= deadline:
             raise AssertionError("writer did not enable")
@@ -41,7 +41,7 @@ def check_queue():
         enable(writer)
         for i in range(12):
             writer.submit(
-                [f"hs_{i:032x}"],
+                [writer.control.replay_prefix + f"{i:032x}"],
                 [torch.ones(1, 4)],
                 1,
                 torch.tensor([i]),
@@ -49,6 +49,7 @@ def check_queue():
                 torch.tensor([0, 1]),
                 torch.tensor([0]),
                 [1],
+                prefix=writer.control.replay_prefix,
             )
         writer.close()
         assert (writer.saved, writer.errors, writer.dropped, writer.used) == (12, 0, 0, 0)
@@ -56,9 +57,9 @@ def check_queue():
 
         limited = BatchWriter(CaptureConfig(Path(d), (1,), batches=1, max_bytes=16), {}, 0)
         enable(limited)
-        assert not limited.reserve(17)
-        assert limited.reserve(16)
-        assert not limited.reserve(1)
+        assert not limited.reserve(17, limited.control.replay_prefix)
+        assert limited.reserve(16, limited.control.replay_prefix)
+        assert not limited.reserve(1, limited.control.replay_prefix)
         limited.release(16)
         limited.close()
         assert limited.dropped == 2
@@ -121,10 +122,14 @@ def main():
         pending, draft = c.split(aux, False)
         assert draft[0] is aux[0] and draft[1] is aux[2]
         assert c.split(aux, True)[0] is None
-        prefill_id, decode_id, replay_id = (f"hs_{i:032x}" for i in range(3))
+        prefill_id, decode_id, replay_id = (
+            c.writer.control.replay_prefix + f"{i:032x}" for i in range(3)
+        )
         b = NS(
             req_ids=[prefill_id, "other"],
             num_tokens=5,
+            query_start_loc_np=[0, 3, 5],
+            is_prefilling_np=[True, True],
             input_ids=torch.arange(6),
             positions=torch.tensor([0, 1, 2, 0, 1, 0]),
             query_start_loc=torch.tensor([0, 3, 5]),
@@ -132,10 +137,15 @@ def main():
         )
         c.submit(b, pending, torch.tensor([1, 0]))
         b.req_ids = [decode_id]
+        b.is_prefilling_np = [False]
+        b.query_start_loc_np = [0, 1]
         b.num_tokens = 1
         b.query_start_loc = torch.tensor([0, 1])
         b.positions[0] = 2
         b.input_ids[0] = 42
+        c.submit(b, pending, torch.tensor([0]))
+        b.is_prefilling_np = [True]
+        b.req_ids = [prefill_id]
         c.submit(b, pending, torch.tensor([0]))
         b.req_ids = [replay_id]
         c.replay.replay_batch = NS(rows=torch.tensor([], dtype=torch.long))
@@ -143,12 +153,12 @@ def main():
         c.close()
         assert c.writer.saved == 3 and c.writer.errors == 0
         out = root / "ok.safetensors"
-        assemble(root, [prefill_id, decode_id], 3, out)
+        assemble(root, [prefill_id], 3, out)
         result = load_file(out)
         assert result["token_ids"].tolist() == [0, 1, 42]
         assert result["hidden_states"].shape == (3, 3, 2)
         assert result["hidden_states"][0, :, 0].tolist() == [8, 16, 26]
-        for req in [[replay_id, prefill_id], [prefill_id], [prefill_id, "other"]]:
+        for req in [[replay_id, prefill_id], [decode_id], [prefill_id, "other"]]:
             try:
                 assemble(root, req, 3, root / "bad.safetensors")
             except ValueError:

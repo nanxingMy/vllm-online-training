@@ -54,7 +54,7 @@ class DatasetWriter:
             yield result
 
     def submit(self, rid, prompt, response, finish):
-        if not prompt or not response or len(prompt) + len(response) > 131072:
+        if not prompt or not response:
             return
         with self.lock:
             if not self.control.enabled or self.queue.full():
@@ -99,3 +99,38 @@ def attach(actor):
         from .replay import start_consumer
 
         start_consumer(engine, root, version)
+    # The XDS instant endpoint does not expose per-engine KV usage.
+    threading.Thread(target=_report_load, args=(root, engine), daemon=True).start()
+
+
+def _report_load(root, engine):
+    from .control import _command
+
+    directory = root / ".hs-control"
+    path = directory / (uuid.uuid4().hex + ".load")
+    while True:
+        time.sleep(0.5)
+        try:
+            command = _command(directory)
+            if not command["enabled"] or command.get("mode") != "replay":
+                continue
+            stats = engine._logger_holder.instance.last_scheduler_stats
+            requests = engine.engine.output_processor.external_req_ids.copy()
+            prefix = "hsr_" + command["generation"] + "_"
+            replay = sum(key.startswith(prefix) for key in requests)
+            _write(
+                path,
+                dict(
+                    generation=command["generation"],
+                    timestamp=time.time(),
+                    running=len(requests) - replay,
+                    waiting=max(
+                        0, stats.num_waiting_reqs + stats.num_skipped_waiting_reqs - replay
+                    ),
+                    kv_pct=float(stats.kv_cache_usage) * 100,
+                ),
+                permissions=0o600,
+            )
+        except Exception:
+            # Missing or stale snapshots must block admission without affecting inference.
+            time.sleep(1)

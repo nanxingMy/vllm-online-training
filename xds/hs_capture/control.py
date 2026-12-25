@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -26,7 +27,7 @@ def _write(path, value, *, permissions=0o644):
         Path(temp.name).unlink(missing_ok=True)
 
 
-def _command(directory):
+def _command(directory, *, dataset=False):
     try:
         command = json.loads((directory / "command.json").read_text())
     except FileNotFoundError:
@@ -38,11 +39,19 @@ def _command(directory):
         or not all(isinstance(worker, str) for worker in command["targets"])
     ):
         raise ValueError("Invalid capture command")
+    # Workers may encounter a command left by an older frontend during upgrades.
+    if not dataset and (
+        command.get("mode") != "replay" or not re.fullmatch("[a-f0-9]{32}", command["generation"])
+    ):
+        command["enabled"] = False
     return command
 
 
-def capture_status(root, enable=None, *, mode="direct", generation=None, dataset=False):
+def capture_status(root, enable=None, *, mode=None, generation=None, dataset=False):
     """Publish a command atomically and report acknowledgements from live writers."""
+    if enable and not dataset and mode != "replay":
+        raise ValueError("Hidden states require an explicit replay session")
+    mode = "dataset" if dataset else "replay"
     directory = Path(root) / ".hs-control"
     if dataset:
         directory = directory / "dataset"
@@ -60,30 +69,26 @@ def capture_status(root, enable=None, *, mode="direct", generation=None, dataset
                         expired[path.stem] = json.load(f)
             except FileNotFoundError:
                 continue
-        command = _command(directory)
-        current = command.get("mode", "direct")
+        command = _command(directory, dataset=dataset)
         if generation is not None and generation != command["generation"]:
             raise ValueError("Capture generation changed")
         if (
             enable
-            and command["enabled"]
-            and current != mode
-            and set(command["targets"]) & workers.keys()
-        ):
-            raise ValueError("Stop the active capture mode first")
-        if (
-            enable
             and mode == "replay"
-            and any(not w.get("replay_capable") for w in workers.values())
+            and any(w.get("replay_protocol") != 2 for w in workers.values())
         ):
             raise ValueError("Upgrade all capture workers before replay")
         if enable is True and (not workers or any(w["failed"] for w in workers.values())):
             raise ValueError("Capture workers unavailable")
         if enable is not None:
             targets = sorted(workers) if enable else command["targets"]
-            if command["enabled"] != enable or command["targets"] != targets:
+            if (
+                command["enabled"] != enable
+                or command["targets"] != targets
+                or command.get("mode") != mode
+            ):
                 command = {"generation": uuid.uuid4().hex, "targets": targets, "enabled": enable}
-                command["mode"] = mode if enable else current
+                command["mode"] = mode
                 _write(directory / "command.json", command)
         targets = set(command["targets"])
         desired = command["enabled"]
@@ -118,7 +123,7 @@ def capture_status(root, enable=None, *, mode="direct", generation=None, dataset
             state = "enabled" if desired else "disabled"
         return dict(
             state=state,
-            mode=command.get("mode", "direct"),
+            mode=mode,
             workers=len(workers),
             confirmed=confirmed,
             generation=command["generation"],
@@ -130,6 +135,7 @@ class WorkerControl:
     """Only the background thread touches shared storage. A stalled read expires locally."""
 
     def __init__(self, root, writer, *, dataset=False):
+        self.dataset = dataset
         self.directory = root / ".hs-control"
         if dataset:
             self.directory = self.directory / "dataset"
@@ -154,7 +160,7 @@ class WorkerControl:
                 start = time.monotonic()
                 try:
                     self.directory.mkdir(mode=0o770, parents=True, exist_ok=True)
-                    command = _command(self.directory)
+                    command = _command(self.directory, dataset=self.dataset)
                     with self.writer.lock:
                         enabled = (
                             command["enabled"]
@@ -164,7 +170,7 @@ class WorkerControl:
                         )
                         self.replay_prefix = (
                             "hsr_" + command["generation"] + "_"
-                            if command.get("mode") == "replay"
+                            if enabled and command.get("mode") == "replay"
                             else ""
                         )
                         self.until = start + LEASE if enabled else 0.0
@@ -175,7 +181,7 @@ class WorkerControl:
                         generation=generation,
                         enabled=enabled,
                         failed=self.writer.disabled,
-                        replay_capable=True,
+                        replay_protocol=2,
                     )
                     if report != last_report or start >= heartbeat:
                         _write(path, report)

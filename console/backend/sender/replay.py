@@ -14,9 +14,10 @@ from flask import jsonify
 from safetensors import safe_open
 
 from hs_capture.control import _write, capture_status
-from tools.assemble import assemble
+from hs_capture.replay import LEASE_SECONDS
+from tools.assemble import IncompleteLayerCoverage, assemble
 
-from .client import available, call
+from .client import call
 from .monitor import MAX_AGE, number
 
 log = logging.getLogger(__name__)
@@ -24,16 +25,18 @@ log = logging.getLogger(__name__)
 
 def idle(monitor):
     service = monitor.service
+    sample = monitor.sample()
+    if (
+        sample.level not in {"idle", "low", "medium"}
+        or not monitor.fresh(sample)
+        or not {"memory_pct", "kv_pct", "waiting", "running"} <= sample.values.keys()
+        or sample.values["waiting"] != 0
+        or sample.values["running"] != 0
+    ):
+        return False
     if not service.get("replay_instant_metrics"):
-        sample = monitor.sample()
-        return (
-            sample.level == "idle"
-            and monitor.fresh(sample)
-            and sample.values["waiting"] == sample.values["running"] == 0
-        )
+        return True
     try:
-        if not available(service):
-            return False
         data = call(service, path=service["replay_instant_metrics"])
         now = time.time()
         engines = data["decode_engines"]
@@ -66,6 +69,10 @@ def verify(root, key, rid, tokens):
         tmp.unlink(missing_ok=True)
 
 
+class ReplayCancelled(Exception):
+    """This sample remains eligible for the next round."""
+
+
 class Replay:
     def __init__(self, root):
         self.root = root
@@ -76,6 +83,7 @@ class Replay:
         self.message = "未启动"
         self.saved = 0
         self.skipped = 0
+        self.incomplete = self.cancelled = 0
 
     def start(self, monitor):
         with self.lock:
@@ -88,7 +96,7 @@ class Replay:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 status = capture_status(self.root, True, mode="replay")
                 self.stop.clear()
-                self.saved = self.skipped = 0
+                self.saved = self.skipped = self.incomplete = self.cancelled = 0
                 self.running = True
                 self.message = "等待采集端确认"
                 threading.Thread(
@@ -116,13 +124,22 @@ class Replay:
                     self.skipped += 1
                     continue
                 tokens = record["prompt_token_ids"] + record["output_token_ids"]
-                if len(tokens) > monitor.service.get("replay_max_tokens", 4096):
+                limit = monitor.service.get("replay_max_tokens")
+                if limit is not None and len(tokens) > limit:
                     self.skipped += 1
                     continue
                 if not self.admit(monitor, generation):
                     break
-                if not self.dispatch(key, tokens, generation):
-                    break
+                try:
+                    if not self.dispatch(key, tokens, generation, monitor):
+                        break
+                except ReplayCancelled:
+                    self.cancelled += 1
+                    continue
+                except IncompleteLayerCoverage:
+                    self.incomplete += 1
+                    log.warning("Incomplete replay layer coverage for dataset key %s", key)
+                    continue
                 self.saved += 1
             self.message = "已停止" if self.stop.is_set() else "本轮已完成"
         except Exception:
@@ -155,30 +172,67 @@ class Replay:
             self.stop.wait(1)
         return False
 
-    def dispatch(self, key, tokens, generation):
+    def dispatch(self, key, tokens, generation, monitor):
         attempt = uuid.uuid4().hex
-        job = dict(key=key, generation=generation, attempt=attempt, expires=time.time() + 5)
+        job = dict(
+            protocol=2, key=key, generation=generation, attempt=attempt, expires=time.time() + 5
+        )
         pending = self.directory / "pending.json"
         done = self.directory / (attempt + ".done")
-        with self.lock:
-            if self.stop.is_set():
-                return False
-            self.message = "正在回放"
-            _write(pending, job, permissions=0o600)
-        deadline = time.monotonic() + 180
-        while not done.exists():
-            if time.monotonic() > deadline or (pending.exists() and time.time() >= job["expires"]):
-                raise TimeoutError("Replay not acknowledged")
-            time.sleep(0.25)
-        ok = json.loads(done.read_text())["ok"]
-        done.unlink()
-        if not ok:
-            raise ValueError("Engine rejected replay")
+        lease = self.directory / (attempt + ".lease")
+
+        def renew():
+            _write(
+                lease,
+                dict(generation=generation, until=time.time() + LEASE_SECONDS),
+                permissions=0o600,
+            )
+
+        try:
+            with self.lock:
+                if self.stop.is_set():
+                    return False
+                self.message = "正在回放"
+                renew()
+                _write(pending, job, permissions=0o600)
+            deadline = time.monotonic() + 180
+            next_check = time.monotonic() + 1
+            cancelled = False
+            while not done.exists():
+                now = time.monotonic()
+                if now > deadline or (pending.exists() and time.time() >= job["expires"]):
+                    raise TimeoutError("Replay not acknowledged")
+                if not cancelled and (self.stop.is_set() or now >= next_check):
+                    safe = not self.stop.is_set() and idle(monitor)
+                    if not safe or self.stop.is_set():
+                        cancelled = True
+                        self.message = "正在取消回放"
+                        lease.unlink(missing_ok=True)
+                        try:
+                            pending.unlink()
+                        except FileNotFoundError:
+                            pass  # Claimed. Wait for the consumer before another dispatch.
+                        else:
+                            raise ReplayCancelled
+                    else:
+                        renew()
+                        next_check = time.monotonic() + 1
+                time.sleep(0.1)
+            result = json.loads(done.read_text())
+            done.unlink()
+            if cancelled or result.get("cancelled") or self.stop.is_set():
+                raise ReplayCancelled
+            if not result["ok"]:
+                raise ValueError("Engine rejected replay")
+        finally:
+            lease.unlink(missing_ok=True)
         self.message = "正在校验"
         for attempt_number in range(10):
             try:
                 verify(self.root, key, f"hsr_{generation}_{attempt}", tokens)
                 return True
+            except IncompleteLayerCoverage:
+                raise
             except ValueError:
                 if attempt_number == 9:
                     raise
@@ -203,6 +257,8 @@ def register_replay(app, root, monitors):
                 message=replay.message,
                 saved=replay.saved,
                 skipped=replay.skipped,
+                incomplete=replay.incomplete,
+                cancelled=replay.cancelled,
                 capture=capture["state"],
                 mode=capture["mode"],
             )
@@ -223,11 +279,11 @@ def register_replay(app, root, monitors):
         if not isinstance(node, str) or node not in monitors:
             return jsonify(error="请设置与共享目录对应的 HS_REPLAY_SERVICE"), 400
         monitor = monitors[node]
-        limit = monitor.service.get("replay_max_tokens", 4096)
-        if type(limit) is not int or not 1 <= limit <= 131072:
-            return jsonify(error="回放长度上限需为 1 至 131072 的整数"), 400
-        if not (monitor.service.get("replay_instant_metrics") or monitor.service.get("metrics")):
-            return jsonify(error="请为该实例配置回放监测指标"), 400
+        limit = monitor.service.get("replay_max_tokens")
+        if limit is not None and (type(limit) is not int or limit < 1):
+            return jsonify(error="回放长度上限需为正整数"), 400
+        if not monitor.service.get("metrics"):
+            return jsonify(error="请配置 metrics，包含业务并发、排队、显存和 KV Cache 使用率"), 400
         try:
             replay.start(monitor)
             return jsonify(running=True), 202

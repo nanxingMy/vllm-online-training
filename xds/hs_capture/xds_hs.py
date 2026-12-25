@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import socket
 from contextlib import suppress
 from pathlib import Path
@@ -151,40 +152,57 @@ class Capture:
         try:
             replay = getattr(self.replay, "replay_batch", None)
             prefix = self.writer.control.replay_prefix
-            if isinstance(prefix, str) and prefix:
-                # Slice on CPU batch boundaries before submitting any device copies.
-                for i, rid in enumerate(batch.req_ids):
-                    if not rid.startswith(prefix) or not batch.is_prefilling_np[i]:
-                        continue
-                    a, b = map(int, batch.query_start_loc_np[i : i + 2])
-                    self.writer.submit(
-                        [rid],
-                        [layer[a:b] for layer in states],
-                        b - a,
-                        batch.input_ids[a:b],
-                        batch.positions[a:b],
-                        batch.query_start_loc[i : i + 2] - a,
-                        rejected[i : i + 1],
-                        batch.prefill_len_np[i : i + 1],
-                        replay.rows if replay is not None else None,
-                        row_offset=a,
-                        prefix=prefix,
-                    )
+            if not prefix:
                 return
-            self.writer.submit(
-                list(batch.req_ids),
-                states,
-                batch.num_tokens,
-                batch.input_ids,
-                batch.positions,
-                batch.query_start_loc,
-                rejected,
-                batch.prefill_len_np,
-                replay.rows if replay is not None else None,
-            )
+            # Slice on CPU batch boundaries before submitting any device copies.
+            for i, rid in enumerate(batch.req_ids):
+                if not rid.startswith(prefix) or not batch.is_prefilling_np[i]:
+                    continue
+                a, b = map(int, batch.query_start_loc_np[i : i + 2])
+                self.writer.submit(
+                    [rid],
+                    [layer[a:b] for layer in states],
+                    b - a,
+                    batch.input_ids[a:b],
+                    batch.positions[a:b],
+                    batch.query_start_loc[i : i + 2] - a,
+                    rejected[i : i + 1],
+                    batch.prefill_len_np[i : i + 1],
+                    replay.rows if replay is not None else None,
+                    row_offset=a,
+                    prefix=prefix,
+                )
         except Exception:
             self.writer.fail("skipped batch")
 
     def close(self):
         if self.writer is not None:
             self.writer.close()
+
+
+def enable_replay_rows(state):
+    """Opt in per request after native slot initialization, on every TP rank."""
+    if type(state).__module__ != "vllm.models.deepseek_v41.nvidia.model_state":
+        return
+    if getattr(state, "decoder_replay_layers", None) is None:
+        return
+    native = state.add_request
+
+    def add_request(req_index, new_req_data):
+        result = native(req_index, new_req_data)
+        # Native add_request resets the flag on slot reuse. Never clear native flags.
+        try:
+            rid = new_req_data.req_id
+            if rid.startswith("hsr_"):
+                marker = (new_req_data.sampling_params.extra_args or {}).get("hs_replay")
+                if (
+                    isinstance(marker, str)
+                    and re.fullmatch(r"hsr_[0-9a-f]{32}_[0-9a-f]{32}", marker)
+                    and (rid == marker or rid.startswith(marker + "-"))
+                ):
+                    state._keeps_rows_np[req_index] = True
+        except Exception:
+            pass  # Incompatible optional metadata must not fail a native request.
+        return result
+
+    state.add_request = add_request

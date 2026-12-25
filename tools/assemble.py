@@ -11,6 +11,10 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 
+class IncompleteLayerCoverage(ValueError):
+    """Every token is present, but some requested layer outputs were not computed."""
+
+
 def assemble(
     root: Path,
     ids: list[str],
@@ -97,7 +101,7 @@ def assemble(
     if not torch.equal(result["positions"][order], torch.arange(length)):
         raise ValueError("Missing, overlapping or unexpected token positions")
     if not result["computed_mask"].all():
-        raise ValueError("Partial replay rows cannot form a complete sample")
+        raise IncompleteLayerCoverage("Partial replay rows cannot form a complete sample")
     result = {k: v[order] for k, v in result.items()}
     result["layer_ids"] = torch.tensor(json.loads(contract[2]))
     x = result["hidden_states"]

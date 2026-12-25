@@ -52,11 +52,6 @@ def status(response: Response):
     return _control(response)
 
 
-@router.post("/hidden-states/start")
-def start(response: Response):
-    return _control(response, True)
-
-
 @router.post("/hidden-states/stop")
 def stop(response: Response):
     return _control(response, False)
