@@ -19,7 +19,7 @@ flowchart LR
 
 先确认业务方开放了推理和只读指标接口，采集镜像已启用非阻塞写入，并约定了请求标识的透传方式。Web 平台只管理自己的请求和数据，不接管业务服务。
 
-在「服务监测」查看排队、运行请求、KV Cache、GPU、显存以及延迟。负载上升时降低发送速率和并发，达到阈值或监测异常时暂停。已有配置升级后需要补充 `metrics` 才能继续发送。详见[负载保护和按请求采集](docs/monitoring.md)。
+在「服务监测」查看排队、运行请求、KV Cache、GPU、显存以及延迟。负载上升时降低发送速率和并发，达到阈值或监测异常时暂停。已有配置升级后需要补充 `metrics` 才能继续发送。详见[负载保护和采集控制](docs/monitoring.md)。
 
 ## 模型侧启动配置
 
@@ -34,7 +34,29 @@ flowchart LR
   value: "36,37,38,last"
 ```
 
-Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录替换占位符。输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [模型采集配置](docs/capture.md#3-启用采集)。在线采集只保存标记请求，网关需将请求 ID 透传到模型 worker。[请求标记说明](docs/monitoring.md#按请求标记)
+Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录替换占位符。输出目录必须是模型容器内可写且 Web 主机也能访问的共享目录。层号从 1 开始，也可用 `last:4`。修改配置后由业务方重启模型实例。详见 [模型采集配置](docs/capture.md#3-启用采集)。模型启动后默认停止采集。由管理端对本实例调用开启、关闭接口。
+
+### 运行时启停
+
+部署 Kubernetes XDS 时，可直接在推理服务调用 [XDS 启停接口](xds/README.md#kubernetes-xds-管理接口)，无需启动 Web 管理端。
+
+Web 管理端的 `HS_ROOT` 和模型 Pod 的 `VLLM_HS_DIR` 必须指向同一份可读写共享存储，每个独立部署使用独立目录。先更新所有模型 worker 的采集包和 Web 管理端。管理端和 worker 需有权在同一控制目录中创建、读取文件并原子重命名，跨主机使用同步时钟。启动 Web 的命令见下节。
+
+在管理端调用以下接口。先查询 `workers` 是否等于预期的 TP 组数。每个参与采集的 TP 组由 rank 0 注册一个 writer，带数据并行的部署可能在一个 Pod 内注册多个 writer。
+
+```bash
+ADMIN=http://127.0.0.1:8765
+curl -sS "$ADMIN/api/capture"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "$ADMIN/api/capture/start"
+curl -sS "$ADMIN/api/capture"
+# 完成采集后关闭
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "$ADMIN/api/capture/stop"
+curl -sS "$ADMIN/api/capture"
+```
+
+启停接口短暂等待 worker 确认；`200` 表示已确认，`202` 表示命令已发布、仍需轮询。并发下命令被另一次操作取代时返回 `409`。等待 `state=enabled` 再发送需要完整采集的请求。开启期间包含普通业务请求。停止时各 worker 停止接收新批次，已入队分片写完后确认 `disabled`。启停以推理批次为边界，跨越切换边界的请求可能只有部分位置，导出工具会拒绝不完整样本。管理接口沿用控制台的回环地址和 JSON POST 约束，只对受信任的操作者开放。
+
+每个新启动的 writer 初始关闭。滚动更新后出现 `partial` 时，核对实例已就绪，再调用开启接口覆盖当前全部 writer。`unavailable` 表示没有可用的确认结果。状态中的 `confirmed` 和 `workers` 分别表示已确认数和在线数。控制信息保存在共享目录的 `.hs-control/`，worker 在后台读取。控制存储失联时本地许可会过期。关闭期间仍可能存在模型辅助输出层的前向开销。
 
 ## 启动 Web 前端
 

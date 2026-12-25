@@ -51,6 +51,10 @@ class CaptureIsolationTests(unittest.TestCase):
             },
             clear=True,
         )
+        # Exercise data-path faults with capture active, independently of the HTTP switch.
+        control = patch("hs_capture.writer.WorkerControl")
+        control.start().return_value.enabled = True
+        self.addCleanup(control.stop)
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -155,7 +159,6 @@ class CaptureIsolationTests(unittest.TestCase):
         self.assertEqual(capture.split(["extra", "a", "b"], False), (None, ["a", "b"]))
 
     def test_stalled_storage_does_not_block_shutdown(self):
-
         capture = self.capture()
         writer = capture.writer
         started, unblock, closed = Event(), Event(), Event()

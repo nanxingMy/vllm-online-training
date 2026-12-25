@@ -4,7 +4,6 @@ import atexit
 import json
 import logging
 import queue
-import re
 import tempfile
 import threading
 import uuid
@@ -15,13 +14,9 @@ import torch
 from safetensors.torch import save_file
 
 from .config import CaptureConfig
+from .control import WorkerControl
 
 log = logging.getLogger(__name__)
-MARKED = re.compile(r"(?:chatcmpl-)?hs_[0-9a-f]{32}(?:-[a-zA-Z0-9_-]+)?")
-
-
-def marked(rid):
-    return isinstance(rid, str) and MARKED.fullmatch(rid) is not None
 
 
 def _log(method, *args):
@@ -48,7 +43,12 @@ class BatchWriter:
         self.used = 0
         self.step = self.dropped = self.errors = self.saved = 0
         self.thread = threading.Thread(target=self.write, daemon=True)
-        self.thread.start()
+        self.control = WorkerControl(config.root, self)
+        try:
+            self.thread.start()
+        except Exception:
+            self.control.close()
+            raise
         atexit.register(self.close)
 
     def fail(self, reason):
@@ -62,7 +62,12 @@ class BatchWriter:
     def reserve(self, size: int) -> bool:
         """Online producers never wait on disk, queue capacity or logging under the lock."""
         with self.lock:
-            if self.closed or self.disabled or not self.thread.is_alive():
+            if (
+                self.closed
+                or self.disabled
+                or not self.control.enabled
+                or not self.thread.is_alive()
+            ):
                 return False
             if self.inflight < self.config.batches and self.used + size <= self.config.max_bytes:
                 self.inflight += 1
@@ -74,7 +79,7 @@ class BatchWriter:
         return False
 
     def submit(self, ids, states, n, tokens, positions, starts, rejected, lengths, rows=None):
-        if self.disabled or self.closed or not ids or not any(map(marked, ids)):
+        if self.disabled or self.closed or not ids or not self.control.enabled:
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):
@@ -139,6 +144,7 @@ class BatchWriter:
             finally:
                 self.release(size)
                 del item, data
+        self.control.close()
 
     def save(self, step, ids, states, tokens, pos, starts, rejected, lengths, rows):
         ends = starts.tolist()
@@ -157,9 +163,6 @@ class BatchWriter:
         for rid, length, a, b, r in zip(ids, lengths, ends, ends[1:], rejected.tolist()):
             if not 0 <= r <= b - a:
                 raise ValueError("Invalid rejected token count")
-            if not marked(rid):
-                keep.append((a, b))
-                continue
             selected_ids.append(rid)
             selected_lengths.append(length)
             if r:

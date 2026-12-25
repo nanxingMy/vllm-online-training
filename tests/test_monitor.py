@@ -100,14 +100,15 @@ DCGM_FI_DEV_GPU_UTIL 50
 
 
 class IsolationTests(unittest.TestCase):
-    def test_mixed_batch(self):
+    @patch("hs_capture.writer.WorkerControl")
+    def test_mixed_batch(self, control):
+        control.return_value.enabled = True
         with tempfile.TemporaryDirectory() as directory:
             config = CaptureConfig(Path(directory), (1, 2))
             writer = BatchWriter(config, {}, 2)
             key = "chatcmpl-hs_" + "a" * 32 + "-worker"
             ids = ["business", key, "other"]
             values = torch.arange(1, 8)
-            writer.submit(["unmarked"], [], 0, None, None, None, None, None)
             writer.submit(
                 ids,
                 [values[:, None], values[:, None]],
@@ -122,9 +123,14 @@ class IsolationTests(unittest.TestCase):
             writer.close()
             self.assertEqual(writer.saved, 1)
             with safe_open(next(writer.path.glob("*.safetensors")), framework="pt") as f:
-                self.assertEqual(json.loads(f.metadata()["request_ids"]), [key])
-                self.assertEqual(f.get_tensor("token_ids").tolist(), [3, 4])
-                self.assertEqual(f.get_tensor("hidden_states")[:, 0, 0].tolist(), [3, 4])
-                self.assertEqual(f.get_tensor("offsets").tolist(), [0, 2])
-                self.assertEqual(f.get_tensor("prefill_lengths").tolist(), [3])
-                self.assertTrue(f.get_tensor("computed_mask").all())
+                self.assertEqual(json.loads(f.metadata()["request_ids"]), ids)
+                self.assertEqual(f.get_tensor("token_ids").tolist(), [1, 2, 3, 4, 6, 7])
+                self.assertEqual(
+                    f.get_tensor("hidden_states")[:, 0, 0].tolist(), [1, 2, 3, 4, 6, 7]
+                )
+                self.assertEqual(f.get_tensor("offsets").tolist(), [0, 2, 4, 6])
+                self.assertEqual(f.get_tensor("prefill_lengths").tolist(), [2, 3, 2])
+                self.assertEqual(
+                    f.get_tensor("computed_mask")[:, 1].tolist(),
+                    [False, False, True, True, False, False],
+                )

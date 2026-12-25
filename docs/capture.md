@@ -70,7 +70,7 @@ flowchart TD
     Layers --> Forward["execute_model<br/>模型返回主输出和原生 aux"]
     Forward --> Split["Capture.draft / select · 按层号分流"]
     Split -->|"原有辅助层 37 / 38 / 39"| Draft["dSpark 投机解码"]
-    Split -->|"采集层 36 / 37 / 38 / 40"| Pending["TP rank 0 暂存本步张量"]
+    Split -->|"采集层 36 / 37 / 38 / 40"| Pending["开关开启时 TP rank 0 暂存本步张量"]
     Forward -->|"主输出"| Sample["sample_tokens · 采样与拒绝判定"]
     Sample -->|"num_rejected"| Submit["Capture.submit"]
     Pending --> Submit
@@ -99,7 +99,7 @@ flowchart TD
 
 - `xds/hs_capture/xds_hs.py` 为采集模块，`vllm_xds_engine/hidden_states_patch.py` 由原有 XDS 补丁注册器按需加载。
 - `vllm/models/deepseek_v41/nvidia/model.py` 和 `vllm/models/glm5next/common/model.py` 提供模型原生辅助输出。
-- 运行镜像新增四个采集模块和引擎插件，并更新当前镜像中 XDS 补丁包的 Ray 和 spawn 注册路径。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
+- 运行镜像新增采集模块和引擎插件，并更新当前镜像中 XDS 补丁包的 Ray 和 spawn 注册路径。构建补丁、导出工具和测试脚本不随运行镜像分发。Dockerfile 使用 BuildKit 只读挂载构建脚本。
 
 ## 3. 启用采集
 
@@ -113,7 +113,7 @@ XDS `xds-cluster` Chart 1.0.20 使用 `global.enableTaskExecutorGroups=true` 和
 
 采集代码随 XDS 包交付。将输出目录设置为工作容器已有的可写目录。Web 端拼接样本时需要能读取同一份数据。直接合入源码的步骤见 [XDS 出包说明](../xds/README.md)。
 
-- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。由部署环境传入容器内可写目录的完整路径即可开启。各实例和 TP rank 的层配置应一致。
+- **开关**　不设置或清空 `VLLM_HS_DIR` 即关闭采集。传入可写目录后默认关闭，通过 [XDS 启停接口](../xds/README.md#kubernetes-xds-管理接口) 或控制台管理接口控制。各实例和 TP rank 的层配置应一致。
 - **层号**　从 1 开始计数。省略时深度至少 26 的模型沿用 `8,16,26`，更浅的模型取最后一层。`3` 只选第 3 层，`last:3` 选最后 3 层。可用 `36,37,38,last` 自动解析最后一层。升序输出，重复或越界会报错。
 
 在线采集优先保留推理结果。采集失败或队列已满时，分片可能不完整。连续 3 次写入或拷贝失败后停用当前写入器，退出时最多等待后台写入 1 秒。只将通过完整性校验的样本交给训练。详见[故障隔离边界](../xds/README.md#4-故障隔离边界)。
@@ -145,13 +145,11 @@ ${VLLM_HS_DIR}/
 
 ## 5. 从一次推理导出样本
 
-在能访问 35 节点的终端发起请求，记录响应的 `id` 和 `usage.total_tokens`。网关需支持标记请求 ID 透传，响应 ID 应与请求标记一致。
+将 `XDS_URL` 设为实例的服务地址。确认管理接口返回 `enabled` 后发送普通请求，记录响应的 `id` 和 `usage.total_tokens`，用于关联和导出同一请求的分片。
 
 ```bash
-RID="hs_$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-curl --noproxy '*' -sS http://192.168.31.35:31015/xds/v1/chat/completions \
+curl --noproxy '*' -sS "$XDS_URL/xds/v1/chat/completions" \
   -H 'Content-Type: application/json' \
-  -H "X-Request-Id: $RID" -H 'X-Hidden-States-Capture: true' \
   -H 'model_endpoint: DeepSeek-V4.1-Flash-1017' \
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"只回复 OK"}],"max_tokens":64,"stream":false}'
 ```

@@ -79,6 +79,8 @@ for item in manifest["samples"]:
 
 | 接口 | 功能 |
 |---|---|
+| GET /api/capture | 查询本实例在线 writer 数和确认状态 |
+| POST /api/capture/start、POST /api/capture/stop | JSON 空对象，按批次启停模型侧采集，详见[调用示例](../README.md#运行时启停) |
 | POST /api/services/reload | 重新读取 Web 主机的 HS_SERVICES 文件 |
 | POST /api/inputs | multipart 字段 file 导入 JSONL |
 | GET /api/inputs | 原始输入列表 |

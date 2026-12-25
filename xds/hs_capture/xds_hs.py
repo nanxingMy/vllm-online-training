@@ -112,6 +112,8 @@ class Capture:
     def disable(self, reason):
         if not self.disabled:
             self.disabled = True
+            if self.writer is not None:
+                self.writer.disabled = True
             _report(reason)
 
     def draft(self, aux):
@@ -127,7 +129,13 @@ class Capture:
         return self.select(aux, dummy), self.draft(aux)
 
     def select(self, aux, dummy):
-        if dummy or self.disabled or self.writer is None or self.writer.disabled:
+        if (
+            dummy
+            or self.disabled
+            or self.writer is None
+            or self.writer.disabled
+            or not self.writer.control.enabled
+        ):
             return None
         try:
             if not isinstance(aux, (list, tuple)) or len(aux) != len(self.all_layers):

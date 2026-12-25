@@ -16,7 +16,7 @@
 | `vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py` | 新增 [运行时补丁](vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py)，保留已安装的原始 vLLM runner |
 | `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py` | 将 `XDSHiddenStates` 加入 Ray 默认补丁列表，并在 `manager.apply_from_env` 前注册 |
 | `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py` | 新增按需导入引擎模块的适配类，spawn worker 在原有模型补丁之后通过 `_apply_patch_safely` 调用它。模型注册子进程沿用原分支 |
-| 可导入为 `xds.hs_capture` 的子包 | 将 [四个采集模块](hs_capture/) 放入已有 `xds` Python 包下的 `hs_capture/` |
+| 可导入为 `xds.hs_capture` 的子包 | 将 [采集模块](hs_capture/) 放入已有 `xds` Python 包下的 `hs_capture/` |
 
 [注册补丁](vllm_xds/vllm_xds_patch/register_hidden_states.patch) 包含表中两个现有文件的改动。先在 XDS 源码根目录执行以下命令。示例假定两个仓库并列检出，将 `XDS_PY_PACKAGE` 设为当前分支中生成 `import xds` 的包目录（包含 `__init__.py`）。
 
@@ -34,6 +34,7 @@ ENGINE=vllm_xds/vllm_xds_engine/vllm_xds_engine
   cp "$ADAPTER/$ENGINE/hidden_states_patch.py" "$ENGINE/"
   mkdir -p "$XDS_PY_PACKAGE/hs_capture"
   cp "$ADAPTER"/hs_capture/*.py "$XDS_PY_PACKAGE/hs_capture/"
+  (cd "$XDS_PY_PACKAGE" && patch --batch --forward --fuzz=0 -p1) < "$ADAPTER/frontend/register_capture.patch"
 )
 ```
 
@@ -52,12 +53,12 @@ flowchart LR
     H --> L[load_model 配置原生辅助层]
     L --> F[execute_model 分流投机解码和采集层]
     F --> S[sample_tokens 剔除拒绝 token]
-    S --> W[TP rank 0 异步写入 spool]
+    S -->|运行时开关已开启| W[TP rank 0 异步写入 spool]
 ```
 
 236 上取样的 DeepSeek 和 GLM Prefill、Decode 使用相同的 vLLM worker 插件加载入口。采集插件识别的原始 runner SHA-256 为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。从原始业务镜像出包，已包含旧版静态采集补丁的 runner 会触发版本保护。如设置 `VLLM_PLUGINS`，保留已有入口 `xds_patches`。如显式设置 `VLLM_CUSTOM_PATCHES`，在原名单中追加 `XDSHiddenStates`；`VLLM_PATCH_BLACKLIST` 中的同名项可以禁用采集。
 
-从已安装的 wheel 生成镜像增量时，使用对应业务镜像的 Python 包目录，环境中需有 GNU patch。输出含该版本的两个注册文件、引擎模块和四个采集模块。DeepSeek 和 GLM 应分别生成。
+从已安装的 wheel 生成镜像增量时，使用对应业务镜像的 Python 包目录，环境中需有 GNU patch。输出含该版本的两个注册文件、引擎模块和采集模块。DeepSeek 和 GLM 应分别生成。
 
 ```bash
 python3 xds/prepare_package.py "$PACKAGE_ROOT" xds-registry-overlay
@@ -76,7 +77,7 @@ PYTHON
 
 236 的 DeepSeek Prefill 和 GLM Decode 容器已在独立进程中验证此注册补丁的 Ray、spawn 路径，覆盖关闭、名单过滤、原生选层和 CPU 样本导出。DeepSeek 自测使用留存的原始 runner。
 
-旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。新镜像端到端验收需分别检查 Prefill、Decode 分片和最终样本。现场普通 HTTP 入口会重新生成请求 ID，开启按标记采集时需选择能透传该 ID 的入口。
+旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。新镜像端到端验收需分别检查 Prefill、Decode 分片和最终样本。导出按响应 ID 关联两侧 worker 的分片。
 
 ## 2. 配置业务实例
 
@@ -91,7 +92,7 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-采集器始终只保存标记请求，队列满时跳过当前采集批次。网关必须把采集请求的 ID 传到 worker，形如 `hs_` 后接 32 位小写十六进制字符。先验证普通请求无落盘、标记请求有落盘。请求 ID 只能用于筛选，网关还需限制谁能设置标记。
+配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，开启期间所有请求均可采集，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
 
 如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
 
@@ -102,11 +103,52 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 
 在部署 values 的 `workerGroups.taskExecutorGroup-card.hsDataset` 下填写 `hostPath` 和 `mountPath`，分别对应宿主机已有的共享目录和容器内的可写目录。`mountPath` 与 `VLLM_HS_DIR` 填同一个值。补丁在 card 模式下给每个 Prefill 和 Decode 追加卷和挂载，保留原有列表。省略 `hsDataset` 即使用原来的挂载。升级旧镜像时先部署新采集代码，再移除旧的请求筛选配置，以免旧 worker 在重启后采集普通请求。
 
+### Kubernetes XDS 管理接口
+
+35 的 `pipeline-east4-d2` 中，`ray-svc` 将请求转发给 `frontend-executor` Pod。以 Pod 内安装的 Python 包目录为起点，启停接口的调用路径如下。
+
+| Pod 内的相对路径 | 职责 |
+|---|---|
+| `xds/frontend/frontend_executor.py` | 在注册 `models_router` 后导入 `xds.hs_capture.api.router`，以已有的 `_FE_ROUTE_PREFIX`（`/xds/v1`）注册路由。 |
+| `xds/hs_capture/api.py` | 定义 `/hidden-states` 路由组，处理 `GET /status`、`POST /start`、`POST /stop` 并校验管理令牌。 |
+| `xds/hs_capture/control.py` | 前端通过 `capture_status` 发布命令、汇总确认。Prefill 和 Decode Pod 内的 `WorkerControl` 读取命令并回报状态。 |
+| `xds/hs_capture/writer.py` | 写入器根据本地开关决定是否接收新批次，停止时排空已接收的写入。 |
+
+独立的 XDS FrontendExecutor 提供以下接口，与推理共用服务地址。每个实例使用独立的数据目录。所有前端副本与 GPU worker 必须访问同一个 `.hs-control` 目录，底层文件系统需要支持共享文件锁和原子重命名，节点时钟需要同步。
+
+1. 将 [路由注册补丁](frontend/register_capture.patch) 和采集包一起出包。使用 `prepare_package.py` 时会自动接入镜像中已有的 `frontend_executor.py`。仅含推理 worker 的旧镜像可继续构建采集包。
+2. 在 XDS 源码根目录应用 [前端挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-frontend.patch)。将 `feTemplate.hsDataset.hostPath` 和 `mountPath` 设为该实例 worker 的宿主共享目录和容器目录。预先在共享目录下创建 `.hs-control`，仅允许前端及 worker 的服务用户或共享组访问和写入目录；共享的 `lock` 文件需允许两者打开写入。前端只挂载此控制子目录。
+3. 在部署的命名空间生成管理令牌，并将下方条目合并到原有 `feTemplate.containerEnv`。令牌仅提供给前端和有权启停采集的调用方。
+
+```bash
+kubectl -n "$NS" create secret generic xds-hs-control --from-file=token=<(openssl rand -hex 32 | tr -d '\n')
+```
+
+```yaml
+- name: XDS_HS_CONTROL_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: xds-hs-control
+      key: token
+```
+
+```bash
+TOKEN=$(kubectl -n "$NS" get secret xds-hs-control -o jsonpath='{.data.token}' | base64 -d)
+API="$XDS_URL/xds/v1/hidden-states"
+curl -sS -H "Authorization: Bearer $TOKEN" "$API/status"
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/start"
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/stop"
+```
+
+新 worker 默认关闭。开启后，所有普通推理请求在采集窗口内执行的批次均可采集。启停请求幂等，`202` 表示命令已发布。轮询 `status`，确认 `generation` 对应本次命令、`workers` 等于部署的预期 writer 数、`confirmed == workers`，并等待 `enabled` 后再发送目标数据。停止时等待 `disabled`，此时已接收的写入已排空。跨越窗口边界的请求可能只有部分 token。模型进程重启后需重新调用开启接口。状态为 `partial` 时检查 worker 是否替换或失联；缺少配置、控制存储不可用或没有活跃 writer 时接口可返回 `503`。
+
+2026-12-22 在 35 节点的 `pipeline-east4-d2` 实测，10 个前端副本读取到相同状态，8 个 writer 均确认启停。启动后和停止后各发送一个普通请求，均无对应分片。开启期间的普通请求产生 7 个分片，合并为 `[53, 4, 5120]` 的 BF16 样本，层号为 `32,36,38,40`。验收完成后已关闭采集。
+
 ## 3. 验收与回退
 
 - 目前支持生成模型、PP=PCP=DCP=1、关闭快速 KV 共享且模型提供原生辅助层接口。每个 TP 组仅 rank 0 写入 `VLLM_HS_DIR/spool/`。Web 和训练程序独立部署。
 - 先在测试实例检查原投机解码层的顺序和输出。采集初始化失败时尝试恢复原层配置。执行阶段先保留投机解码所需的张量，再选择采集层。停用采集后继续按原顺序分流，避免运行中更改模型输出布局。
-- 队列满时丢弃采集批次，写入异常记日志。标记筛选控制落盘范围，启用辅助层和数据复制仍有开销。对比开关前后的首 token 延迟、吞吐、显存和丢弃计数，逐模型验收。
+- 队列满时丢弃采集批次，写入异常记日志。运行时开关控制落盘时间段，启用辅助层和数据复制仍有开销。对比开关前后的首 token 延迟、吞吐、显存和丢弃计数，逐模型验收。
 - 清空 VLLM_HS_DIR 并按原流程重启即可关闭。需要完全回退时恢复原镜像和原 Chart 配置。
 
 

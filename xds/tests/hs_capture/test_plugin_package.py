@@ -13,6 +13,10 @@ class PluginPackageTests(unittest.TestCase):
     def test_overlay_preserves_registry_and_can_be_rebuilt(self):
         ray, spawn = prepare_package.REGISTRIES
         sources = {
+            prepare_package.FRONTEND: b"""    app.include_router(cluster_info_router, prefix=_FE_ROUTE_PREFIX)
+    app.include_router(models_router, prefix=_FE_ROUTE_PREFIX)
+    app.include_router(chat_router, prefix=_FE_ROUTE_PREFIX)
+""",
             ray: """GLOBAL_VLLM_PATCH = [
     "XDSDelegatingParser",
     "XDSEngineCoreCollectiveRpc",
@@ -41,7 +45,7 @@ def register_subprocess_patches():
             output = root / "overlay"
             prepare_package.prepare(root, output)
             files = {p.relative_to(output): p.read_bytes() for p in output.rglob("*.py")}
-            self.assertEqual(len(files), 7)
+            self.assertEqual(len(files), 10)
             self.assertEqual(prepare_package.overlay(files), files)
             self.assertIn(b'manager.register("XDSHiddenStates"', files[ray])
             self.assertIn(b"_apply_patch_safely(XDSHiddenStates)", files[spawn])

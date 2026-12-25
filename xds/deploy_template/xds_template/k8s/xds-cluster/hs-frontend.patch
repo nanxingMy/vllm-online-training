@@ -1,0 +1,31 @@
+--- a/deploy_template/xds_template/k8s/xds-cluster/templates/fe-deployment.yaml
++++ b/deploy_template/xds_template/k8s/xds-cluster/templates/fe-deployment.yaml
+@@ -85,4 +85,8 @@
+           {{- end }}
+           env:
++            {{- with $values.hsDataset }}
++            - name: VLLM_HS_DIR
++              value: {{ required "feTemplate.hsDataset.mountPath is required" .mountPath | quote }}
++            {{- end }}
+             {{- with $.Values.common.containerEnv }}
+             {{- toYaml . | nindent 12 }}
+@@ -122,4 +126,8 @@
+             {{- end }}
+           volumeMounts:
++            {{- with $values.hsDataset }}
++            - name: hs-control
++              mountPath: {{ printf "%s/.hs-control" (trimSuffix "/" .mountPath) | quote }}
++            {{- end }}
+             {{- if $.Values.global.scc.enable }}
+             - name: scc-ks
+@@ -214,4 +222,10 @@
+           {{- end }}
+       volumes:
++        {{- with $values.hsDataset }}
++        - name: hs-control
++          hostPath:
++            path: {{ printf "%s/.hs-control" (trimSuffix "/" (required "feTemplate.hsDataset.hostPath is required" .hostPath)) | quote }}
++            type: Directory
++        {{- end }}
+         - name: xds-framework-config-volume
+           configMap:

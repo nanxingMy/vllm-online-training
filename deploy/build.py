@@ -51,7 +51,7 @@ def main():
     cfg = get(manifest["config"]["digest"])
     declare_capture_env(cfg)
     packaging = runpy.run_path(str(ROOT / "xds/prepare_package.py"))
-    paths = packaging["REGISTRIES"]
+    paths = (*packaging["REGISTRIES"], packaging["FRONTEND"])
     probe = """
 import json
 import sys
@@ -59,7 +59,7 @@ from pathlib import Path
 from importlib.metadata import distribution
 
 root = Path(distribution("vllm-xds-patch").locate_file(""))
-print(json.dumps([str(root), [(root / name).read_text() for name in sys.argv[1:]]]))
+print(json.dumps([str(root), {name: (root / name).read_text() for name in sys.argv[1:] if (root / name).is_file()}]))
 """
     response = subprocess.check_output(
         ctr
@@ -79,7 +79,7 @@ print(json.dumps([str(root), [(root / name).read_text() for name in sys.argv[1:]
     root = Path(location)
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("Invalid XDS package location")
-    files = packaging["overlay"]({p: s.encode() for p, s in zip(paths, sources, strict=True)})
+    files = packaging["overlay"]({Path(p): s.encode() for p, s in sources.items()})
     prefix = root.relative_to(root.anchor)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as layer:

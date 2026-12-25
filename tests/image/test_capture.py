@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -15,13 +16,29 @@ from vllm_xds_engine import hidden_states_patch
 from vllm_xds_patch.patch_registration import XDSHiddenStates
 
 from xds.hs_capture.config import CaptureConfig
+from xds.hs_capture.control import capture_status
 from xds.hs_capture.writer import BatchWriter
 from xds.hs_capture.xds_hs import Capture, configure
+
+
+def enable(writer):
+    deadline = time.monotonic() + 10
+    root = writer.config.root
+    while not (writer.control.directory / (writer.control.identity + ".worker")).is_file():
+        if time.monotonic() >= deadline:
+            raise AssertionError("writer did not register")
+        time.sleep(0.05)
+    capture_status(root, True)
+    while not writer.control.enabled:
+        if time.monotonic() >= deadline:
+            raise AssertionError("writer did not enable")
+        time.sleep(0.05)
 
 
 def check_queue():
     with tempfile.TemporaryDirectory() as d:
         writer = BatchWriter(CaptureConfig(Path(d), (1,), batches=12, max_bytes=192), {}, 0)
+        enable(writer)
         for i in range(12):
             writer.submit(
                 [f"hs_{i:032x}"],
@@ -38,6 +55,7 @@ def check_queue():
         assert len(list(writer.path.glob("*.safetensors"))) == 12
 
         limited = BatchWriter(CaptureConfig(Path(d), (1,), batches=1, max_bytes=16), {}, 0)
+        enable(limited)
         assert not limited.reserve(17)
         assert limited.reserve(16)
         assert not limited.reserve(1)
@@ -97,6 +115,7 @@ def main():
         )
         os.environ.pop("VLLM_HS_LAYERS", None)
         c = Capture(r, root, 0)
+        enable(c.writer)
         assert c.all_layers == (4, 8, 16, 26)
         aux = [torch.arange(12, dtype=torch.bfloat16).reshape(6, 2) + i for i in c.all_layers]
         pending, draft = c.split(aux, False)
