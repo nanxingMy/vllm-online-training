@@ -54,8 +54,12 @@ flowchart LR
     G -->|否| N[原推理流程]
     H --> L[load_model 配置原生辅助层]
     L --> F[execute_model 分流投机解码和采集层]
-    F --> S[sample_tokens 剔除拒绝 token]
-    S -->|运行时开关已开启| W[TP rank 0 异步写入 spool]
+    F --> S{采集模式}
+    S -->|直接采集| A[当前推理批次]
+    S -->|低峰回放| B[仅本轮标记请求的 Prefill 行]
+    A --> W[TP rank 0 提交拷贝]
+    B --> W
+    W --> C[CPU 后台过滤拒绝行并写入 spool]
 ```
 
 236 上取样的 DeepSeek 和 GLM Prefill、Decode 使用相同的 vLLM worker 插件加载入口。采集插件识别的原始 runner SHA-256 为 `25d555c2d2b7d25bea48bba4696d47f343a228eab29ef2631f231d60128817f2`。从原始业务镜像出包，已包含旧版静态采集补丁的 runner 会触发版本保护。如设置 `VLLM_PLUGINS`，保留已有入口 `xds_patches`。如显式设置 `VLLM_CUSTOM_PATCHES`，在原名单中追加 `XDSHiddenStates`；`VLLM_PATCH_BLACKLIST` 中的同名项可以禁用采集。
@@ -79,7 +83,7 @@ PYTHON
 
 236 的 DeepSeek Prefill 和 GLM Decode 容器已在独立进程中验证此注册补丁的 Ray、spawn 路径，覆盖关闭、名单过滤、原生选层和 CPU 样本导出。DeepSeek 自测使用留存的原始 runner。
 
-旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。新镜像端到端验收需分别检查 Prefill、Decode 分片和最终样本。导出按响应 ID 关联两侧 worker 的分片。
+旧版静态接入曾在 236 的 DeepSeek 内部请求上生成 7 个分片，导出 BF16 样本形状为 `[51, 4, 5120]`。该数据属于旧版 GPU 验证记录。直接采集按响应 ID 关联 Prefill、Decode 分片。低峰回放只检查本轮 Prefill 分片和完整问答的 Token ID。
 
 ## 2. 配置业务实例
 
@@ -94,7 +98,7 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，开启期间所有请求均可采集，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
+配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，直接采集期间所有请求均可采集，低峰回放只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
 
 如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
 
@@ -144,7 +148,7 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/start"
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/stop"
 ```
 
-新 worker 默认关闭。开启后，所有普通推理请求在采集窗口内执行的批次均可采集。启停请求幂等，`202` 表示命令已发布。轮询 `status`，确认 `generation` 对应本次命令、`workers` 等于部署的预期 writer 数、`confirmed == workers`，并等待 `enabled` 后再发送目标数据。停止时等待 `disabled`，此时已接收的写入已排空。跨越窗口边界的请求可能只有部分 token。模型进程重启后需重新调用开启接口。状态为 `partial` 时检查 worker 是否替换或失联；缺少配置、控制存储不可用或没有活跃 writer 时接口可返回 `503`。
+新 worker 默认关闭。上方 `hidden-states/start` 开启直接采集后，所有普通推理请求在采集窗口内执行的批次均可采集。启停请求幂等，`202` 表示命令已发布。轮询 `status`，确认 `generation` 对应本次命令、`workers` 等于部署的预期 writer 数、`confirmed == workers`，并等待 `enabled` 后再发送目标数据。停止时等待 `disabled`，此时已接收的写入已排空。跨越窗口边界的请求可能只有部分 token。模型进程重启后需重新调用开启接口。状态为 `partial` 时检查 worker 是否替换或失联；缺少配置、控制存储不可用或没有活跃 writer 时接口可返回 `503`。
 
 2026-12-22 在 35 节点的 `pipeline-east4-d2` 实测，10 个前端副本读取到相同状态，8 个 writer 均确认启停。启动后和停止后各发送一个普通请求，均无对应分片。开启期间的普通请求产生 7 个分片，合并为 `[53, 4, 5120]` 的 BF16 样本，层号为 `32,36,38,40`。验收完成后已关闭采集。
 
