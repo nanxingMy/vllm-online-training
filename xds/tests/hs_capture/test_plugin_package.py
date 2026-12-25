@@ -13,6 +13,12 @@ class PluginPackageTests(unittest.TestCase):
     def test_overlay_preserves_registry_and_can_be_rebuilt(self):
         ray, spawn = prepare_package.REGISTRIES
         sources = {
+            prepare_package.SERVING[0]: b"""        )
+        logger.info(f"ServingChat.init completed, cost {time.perf_counter()-_serving_start:.2f} s")
+""",
+            prepare_package.SERVING[1]: b"""                )
+            tokenizer = self._vllm_engine.engine.get_tokenizer()
+""",
             prepare_package.FRONTEND: b"""    app.include_router(cluster_info_router, prefix=_FE_ROUTE_PREFIX)
     app.include_router(models_router, prefix=_FE_ROUTE_PREFIX)
     app.include_router(chat_router, prefix=_FE_ROUTE_PREFIX)
@@ -45,7 +51,10 @@ def register_subprocess_patches():
             output = root / "overlay"
             prepare_package.prepare(root, output)
             files = {p.relative_to(output): p.read_bytes() for p in output.rglob("*.py")}
-            self.assertEqual(len(files), 10)
+            self.assertIn(b"attach(self)", files[prepare_package.SERVING[0]])
+            self.assertIn(b"recorder.observe", files[prepare_package.SERVING[1]])
+            self.assertIn(Path("xds/hs_capture/dataset.py"), files)
+            self.assertIn(Path("xds/hs_capture/replay.py"), files)
             self.assertEqual(prepare_package.overlay(files), files)
             self.assertIn(b'manager.register("XDSHiddenStates"', files[ray])
             self.assertIn(b"_apply_patch_safely(XDSHiddenStates)", files[spawn])

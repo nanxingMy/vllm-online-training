@@ -227,9 +227,55 @@ function updateInputs(data, datasetId) {
   if (previous !== $("dataset").value || !current() || datasetId) reset();
 }
 
+async function refreshReplay() {
+  try {
+    const state = await api("replay");
+    const names = {
+      enabled: "记录中",
+      disabled: "已关闭",
+      starting: "正在开启",
+      stopping: "正在关闭",
+      partial: "部分确认",
+      unavailable: "记录端不可用",
+    };
+    $("recordStatus").textContent =
+      names[state.dataset] + " · " + state.count + " 条";
+    $("replayStatus").textContent =
+      (state.node || "未绑定回放服务") +
+      " · " +
+      state.message +
+      " · 本轮已验证 " +
+      state.saved +
+      " 条 · 跳过 " +
+      state.skipped +
+      " 条";
+    $("replayStart").disabled = state.running || !state.node;
+    $("replayStop").disabled = !state.running;
+  } catch {
+    $("replayStatus").textContent = "采集控制暂不可用";
+  }
+}
+
+for (const [button, route] of Object.entries({
+  recordStart: "dataset/start",
+  recordStop: "dataset/stop",
+  replayStart: "replay/start",
+  replayStop: "replay/stop",
+})) {
+  $(button).onclick = async () => {
+    try {
+      await api(route, {});
+      await refreshReplay();
+    } catch (error) {
+      $("replayStatus").textContent = error.message;
+    }
+  };
+}
+
 async function poll(id, datasetId) {
   if (id !== revision || $("scheduler").hidden) return;
   try {
+    void refreshReplay();
     const result = await api("jobs");
     const inputs = await api("inputs");
     if (id === revision) {

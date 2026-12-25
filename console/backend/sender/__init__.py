@@ -13,6 +13,7 @@ from flask import jsonify, request
 from .client import load_services
 from .inputs import register_inputs
 from .monitor import LIMITS, Monitor
+from .replay import register_replay
 from .runner import run
 
 ACTIVE = "('running','paused','stopping','exporting')"
@@ -56,6 +57,7 @@ def register_jobs(app, db, root):
             "UPDATE runs SET hold=NULL,inflight=0,current_parallel=0,current_rate=0 WHERE status='interrupted'"
         )
     register_inputs(app, connect)
+    register_replay(app, root, monitors)
 
     @app.post("/api/services/reload")
     def reload_services():

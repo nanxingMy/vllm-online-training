@@ -1,0 +1,241 @@
+"""Low-load replay dispatch for a single shared XDS instance."""
+
+import fcntl
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from http.client import HTTPException
+
+from flask import jsonify
+from safetensors import safe_open
+
+from hs_capture.control import _write, capture_status
+from tools.assemble import assemble
+
+from .client import available, call
+from .monitor import MAX_AGE, number
+
+log = logging.getLogger(__name__)
+
+
+def idle(monitor):
+    service = monitor.service
+    if not service.get("replay_instant_metrics"):
+        sample = monitor.sample()
+        return (
+            sample.level == "idle"
+            and monitor.fresh(sample)
+            and sample.values["waiting"] == sample.values["running"] == 0
+        )
+    try:
+        if not available(service):
+            return False
+        data = call(service, path=service["replay_instant_metrics"])
+        now = time.time()
+        engines = data["decode_engines"]
+        return (
+            len(engines) == number(data["working_dte_num"]) > 0
+            and all(e["stale"] is False for e in engines)
+            and all(
+                0 <= now - number(data[k]) <= MAX_AGE
+                for k in ("last_valid_ts", "prefill_last_valid_ts", "decode_last_valid_ts")
+            )
+            and number(data["prefill_load_capacity"]) > 0
+            and number(data["current_parallelism"]) == number(data["prefill_load_token"]) == 0
+        )
+    except (OSError, HTTPException, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
+
+
+def verify(root, key, rid, tokens):
+    directory = root / "verified"
+    directory.mkdir(exist_ok=True)
+    target = directory / f"replay_{key}.safetensors"
+    tmp = root / "replay" / (rid + ".tmp")
+    try:
+        assemble(root / "spool", [], len(tokens), tmp, response_id=rid)
+        with safe_open(tmp, framework="pt") as sample:
+            if sample.get_tensor("token_ids").tolist() != tokens:
+                raise ValueError("Replay token IDs changed")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class Replay:
+    def __init__(self, root):
+        self.root = root
+        self.directory = root / "replay"
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.running = False
+        self.message = "未启动"
+        self.saved = 0
+        self.skipped = 0
+
+    def start(self, monitor):
+        with self.lock:
+            if self.running:
+                raise ValueError("回放任务仍在执行")
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lease = (self.directory / "lock").open("a")
+            status = None
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status = capture_status(self.root, True, mode="replay")
+                self.stop.clear()
+                self.saved = self.skipped = 0
+                self.running = True
+                self.message = "等待采集端确认"
+                threading.Thread(
+                    target=self.run, args=(monitor, status["generation"], lease), daemon=True
+                ).start()
+            except Exception:
+                self.running = False
+                lease.close()
+                if status:
+                    capture_status(self.root, False, generation=status["generation"])
+                raise
+
+    def run(self, monitor, generation, lease):
+        try:
+            for path in sorted((self.root / "dataset").glob("*.json")):
+                key = path.stem
+                if self.stop.is_set():
+                    break
+                if not re.fullmatch("[a-f0-9]{32}", key) or path.is_symlink():
+                    continue
+                if (self.root / "verified" / f"replay_{key}.safetensors").exists():
+                    continue
+                record = json.loads(path.read_text())
+                if record["model"] != monitor.service.get("replay_model", monitor.service["model"]):
+                    self.skipped += 1
+                    continue
+                tokens = record["prompt_token_ids"] + record["output_token_ids"]
+                if len(tokens) > monitor.service.get("replay_max_tokens", 4096):
+                    self.skipped += 1
+                    continue
+                if not self.admit(monitor, generation):
+                    break
+                if not self.dispatch(key, tokens, generation):
+                    break
+                self.saved += 1
+            self.message = "已停止" if self.stop.is_set() else "本轮已完成"
+        except Exception:
+            log.exception("Replay paused")
+            self.message = "回放失败，请检查服务日志后重试"
+        finally:
+            try:
+                (self.directory / "pending.json").unlink(missing_ok=True)
+                capture_status(self.root, False, generation=generation)
+            except (OSError, ValueError):
+                self.message = "请核对采集端开关状态"
+            finally:
+                lease.close()
+                self.running = False
+
+    def admit(self, monitor, generation):
+        idle_since = None
+        while not self.stop.is_set():
+            state = capture_status(self.root, generation=generation)["state"]
+            if state not in {"starting", "enabled"}:
+                raise ValueError("Capture workers unavailable")
+            if state == "enabled" and idle(monitor):
+                idle_since = idle_since or time.monotonic()
+                self.message = "确认连续空闲"
+                if time.monotonic() - idle_since >= 5:
+                    return True
+            else:
+                self.message = "等待空闲或监测恢复"
+                idle_since = None
+            self.stop.wait(1)
+        return False
+
+    def dispatch(self, key, tokens, generation):
+        attempt = uuid.uuid4().hex
+        job = dict(key=key, generation=generation, attempt=attempt, expires=time.time() + 5)
+        pending = self.directory / "pending.json"
+        done = self.directory / (attempt + ".done")
+        with self.lock:
+            if self.stop.is_set():
+                return False
+            self.message = "正在回放"
+            _write(pending, job, permissions=0o600)
+        deadline = time.monotonic() + 180
+        while not done.exists():
+            if time.monotonic() > deadline or (pending.exists() and time.time() >= job["expires"]):
+                raise TimeoutError("Replay not acknowledged")
+            time.sleep(0.25)
+        ok = json.loads(done.read_text())["ok"]
+        done.unlink()
+        if not ok:
+            raise ValueError("Engine rejected replay")
+        self.message = "正在校验"
+        for attempt_number in range(10):
+            try:
+                verify(self.root, key, f"hsr_{generation}_{attempt}", tokens)
+                return True
+            except ValueError:
+                if attempt_number == 9:
+                    raise
+                time.sleep(1)
+
+
+def register_replay(app, root, monitors):
+    replay = Replay(root)
+    node = os.getenv("HS_REPLAY_SERVICE")
+
+    @app.get("/api/replay")
+    def replay_status():
+        try:
+            dataset = capture_status(root, dataset=True)
+            capture = capture_status(root)
+            count = sum(1 for _ in (root / "dataset").glob("*.json"))
+            return jsonify(
+                node=node,
+                dataset=dataset["state"],
+                count=count,
+                running=replay.running,
+                message=replay.message,
+                saved=replay.saved,
+                skipped=replay.skipped,
+                capture=capture["state"],
+                mode=capture["mode"],
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return jsonify(error="共享目录不可用"), 503
+
+    @app.post("/api/dataset/<action>")
+    def dataset_control(action):
+        if action not in ("start", "stop"):
+            return jsonify(error="操作无效"), 400
+        try:
+            return jsonify(capture_status(root, action == "start", dataset=True))
+        except (OSError, ValueError, KeyError, TypeError):
+            return jsonify(error="请检查数据记录端及共享目录权限"), 503
+
+    @app.post("/api/replay/start")
+    def start_replay():
+        if not isinstance(node, str) or node not in monitors:
+            return jsonify(error="请设置与共享目录对应的 HS_REPLAY_SERVICE"), 400
+        monitor = monitors[node]
+        limit = monitor.service.get("replay_max_tokens", 4096)
+        if type(limit) is not int or not 1 <= limit <= 131072:
+            return jsonify(error="回放长度上限需为 1 至 131072 的整数"), 400
+        if not (monitor.service.get("replay_instant_metrics") or monitor.service.get("metrics")):
+            return jsonify(error="请为该实例配置回放监测指标"), 400
+        try:
+            replay.start(monitor)
+            return jsonify(running=True), 202
+        except (OSError, ValueError, KeyError, TypeError):
+            return jsonify(error="请检查当前采集模式、实例和共享目录"), 409
+
+    @app.post("/api/replay/stop")
+    def stop_replay():
+        with replay.lock:
+            replay.stop.set()
+        return jsonify(running=replay.running), 202

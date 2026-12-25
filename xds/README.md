@@ -16,6 +16,7 @@
 | `vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py` | 新增 [运行时补丁](vllm_xds/vllm_xds_engine/vllm_xds_engine/hidden_states_patch.py)，保留已安装的原始 vLLM runner |
 | `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch/__init__.py` | 将 `XDSHiddenStates` 加入 Ray 默认补丁列表，并在 `manager.apply_from_env` 前注册 |
 | `vllm_xds/vllm_xds_patch/vllm_xds_patch/patch_registration.py` | 新增按需导入引擎模块的适配类，spawn worker 在原有模型补丁之后通过 `_apply_patch_safely` 调用它。模型注册子进程沿用原分支 |
+| `vllm_xds/vllm_xds_engine/vllm_xds_engine/` 内的 TaskExecutor 和聊天服务 | [记录与回放接入补丁](vllm_xds/vllm_xds_engine/register_dataset.patch) 在 DP actor 完成聊天服务初始化后接入可选模块，并在文本推理生成器处旁路记录结果 |
 | 可导入为 `xds.hs_capture` 的子包 | 将 [采集模块](hs_capture/) 放入已有 `xds` Python 包下的 `hs_capture/` |
 
 [注册补丁](vllm_xds/vllm_xds_patch/register_hidden_states.patch) 包含表中两个现有文件的改动。先在 XDS 源码根目录执行以下命令。示例假定两个仓库并列检出，将 `XDS_PY_PACKAGE` 设为当前分支中生成 `import xds` 的包目录（包含 `__init__.py`）。
@@ -31,6 +32,7 @@ ENGINE=vllm_xds/vllm_xds_engine/vllm_xds_engine
   test -f "$ENGINE/__init__.py"
   git apply --check "$REGISTRATION"
   git apply "$REGISTRATION"
+  (cd vllm_xds/vllm_xds_engine && patch --batch --forward --fuzz=0 -p1) < "$ADAPTER/vllm_xds/vllm_xds_engine/register_dataset.patch"
   cp "$ADAPTER/$ENGINE/hidden_states_patch.py" "$ENGINE/"
   mkdir -p "$XDS_PY_PACKAGE/hs_capture"
   cp "$ADAPTER"/hs_capture/*.py "$XDS_PY_PACKAGE/hs_capture/"
@@ -113,6 +115,8 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 | `xds/hs_capture/api.py` | 定义 `/hidden-states` 路由组，处理 `GET /status`、`POST /start`、`POST /stop` 并校验管理令牌。 |
 | `xds/hs_capture/control.py` | 前端通过 `capture_status` 发布命令、汇总确认。Prefill 和 Decode Pod 内的 `WorkerControl` 读取命令并回报状态。 |
 | `xds/hs_capture/writer.py` | 写入器根据本地开关决定是否接收新批次，停止时排空已接收的写入。 |
+
+问答记录使用同一管理令牌和独立的 `/xds/v1/dataset/{start,stop,status}`。请在共享目录下预建 `.hs-control/dataset/` 和其中的 `lock`，沿用父控制目录及其锁文件的用户组与读写权限。FrontendExecutor 只需挂载原有控制目录。引擎与 Web 需能读写共享根下的 `dataset/`、`replay/`、`spool/` 和 `verified/`。详见 [低峰回放设计和操作](../README.md#从线上问答到低峰回放)。
 
 独立的 XDS FrontendExecutor 提供以下接口，与推理共用服务地址。每个实例使用独立的数据目录。所有前端副本与 GPU worker 必须访问同一个 `.hs-control` 目录，底层文件系统需要支持共享文件锁和原子重命名，节点时钟需要同步。
 

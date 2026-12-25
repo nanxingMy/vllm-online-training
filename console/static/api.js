@@ -9,7 +9,13 @@ export async function api(path, body) {
         }
       : {},
   );
-  if (!res.ok && (path.startsWith("jobs") || path.startsWith("services")))
+  if (
+    !res.ok &&
+    (path.startsWith("jobs") ||
+      path.startsWith("services") ||
+      path.startsWith("replay") ||
+      path.startsWith("dataset/"))
+  )
     throw Error(
       (await res.json().catch(() => ({}))).error ||
         "无法提交任务，请核对节点和数据范围",

@@ -1,0 +1,22 @@
+--- a/vllm_xds_engine/task_executor/vllm_inference_task_executor.py
++++ b/vllm_xds_engine/task_executor/vllm_inference_task_executor.py
+@@ -505,2 +505,8 @@
+         )
++        try:
++            from xds.hs_capture.dataset import attach
++
++            attach(self)
++        except Exception:
++            logger.exception("Optional token recording or replay unavailable")
+         logger.info(f"ServingChat.init completed, cost {time.perf_counter()-_serving_start:.2f} s")
+--- a/vllm_xds_engine/entrypoints/openai/chat_completion/serving.py
++++ b/vllm_xds_engine/entrypoints/openai/chat_completion/serving.py
+@@ -1357,2 +1357,8 @@
+                 )
++                try:
++                    recorder = getattr(self, "hs_dataset", None)
++                    if recorder is not None and not isinstance(task, SeparateInferencePrefillTask):
++                        result_generator = recorder.observe(result_generator, task, sampling_params)
++                except Exception:
++                    logger.exception("Optional token recording skipped")
+             tokenizer = self._vllm_engine.engine.get_tokenizer()

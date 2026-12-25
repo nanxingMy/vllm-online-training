@@ -59,13 +59,17 @@ class BatchWriter:
         if self.failures in (1, self.MAX_FAILURES):
             _log(log.exception, "HS %s step=%d disabled=%s", reason, self.step, self.disabled)
 
-    def reserve(self, size: int) -> bool:
+    def reserve(self, size: int, prefix="") -> bool:
         """Online producers never wait on disk, queue capacity or logging under the lock."""
         with self.lock:
             if (
                 self.closed
                 or self.disabled
                 or not self.control.enabled
+                or (
+                    isinstance(self.control.replay_prefix, str)
+                    and self.control.replay_prefix != prefix
+                )
                 or not self.thread.is_alive()
             ):
                 return False
@@ -78,14 +82,28 @@ class BatchWriter:
             _log(log.warning, "HS capacity exceeded step=%d dropped=%d", self.step, self.dropped)
         return False
 
-    def submit(self, ids, states, n, tokens, positions, starts, rejected, lengths, rows=None):
+    def submit(
+        self,
+        ids,
+        states,
+        n,
+        tokens,
+        positions,
+        starts,
+        rejected,
+        lengths,
+        rows=None,
+        *,
+        row_offset=0,
+        prefix="",
+    ):
         if self.disabled or self.closed or not ids or not self.control.enabled:
             return
         self.step += 1
         if len(states) != len(self.layers) or any(x.ndim != 2 or len(x) < n for x in states):
             raise ValueError("Expected one replicated [tokens,hidden] tensor per layer")
         size = sum(n * x.size(-1) * x.element_size() for x in states)
-        if not self.reserve(size):
+        if not self.reserve(size, prefix):
             return
         try:
 
@@ -102,6 +120,7 @@ class BatchWriter:
                 copy(rejected[: len(ids)]),
                 list(map(int, lengths[: len(ids)])),
                 copy(rows) if rows is not None else None,
+                row_offset,
             )
             event = None
             if states[0].is_cuda:
@@ -146,7 +165,7 @@ class BatchWriter:
                 del item, data
         self.control.close()
 
-    def save(self, step, ids, states, tokens, pos, starts, rejected, lengths, rows):
+    def save(self, step, ids, states, tokens, pos, starts, rejected, lengths, rows, row_offset=0):
         ends = starts.tolist()
         if (
             len(ends) != len(ids) + 1
@@ -177,7 +196,8 @@ class BatchWriter:
         mask = torch.ones((len(tokens), len(states)), dtype=torch.bool)
         if rows is not None:
             valid = torch.zeros(len(tokens), dtype=torch.bool)
-            valid[rows.long()] = True
+            local = rows.long() - row_offset
+            valid[local[(local >= 0) & (local < len(tokens))]] = True
             for i, layer in enumerate(self.layers):
                 if layer >= self.cut:
                     mask[:, i] = valid

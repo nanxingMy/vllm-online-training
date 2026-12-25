@@ -150,6 +150,27 @@ class Capture:
             return
         try:
             replay = getattr(self.replay, "replay_batch", None)
+            prefix = self.writer.control.replay_prefix
+            if isinstance(prefix, str) and prefix:
+                # Slice on CPU batch boundaries before submitting any device copies.
+                for i, rid in enumerate(batch.req_ids):
+                    if not rid.startswith(prefix) or not batch.is_prefilling_np[i]:
+                        continue
+                    a, b = map(int, batch.query_start_loc_np[i : i + 2])
+                    self.writer.submit(
+                        [rid],
+                        [layer[a:b] for layer in states],
+                        b - a,
+                        batch.input_ids[a:b],
+                        batch.positions[a:b],
+                        batch.query_start_loc[i : i + 2] - a,
+                        rejected[i : i + 1],
+                        batch.prefill_len_np[i : i + 1],
+                        replay.rows if replay is not None else None,
+                        row_offset=a,
+                        prefix=prefix,
+                    )
+                return
             self.writer.submit(
                 list(batch.req_ids),
                 states,

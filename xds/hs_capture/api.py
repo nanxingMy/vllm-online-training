@@ -26,17 +26,15 @@ def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depend
         )
 
 
-router = APIRouter(
-    prefix="/hidden-states", tags=["hidden-states"], dependencies=[Depends(authorize)]
-)
+router = APIRouter(tags=["hidden-states"], dependencies=[Depends(authorize)])
 
 
-def _control(response, enable=None):
+def _control(response, enable=None, *, dataset=False):
     root = os.getenv("VLLM_HS_DIR")
     if not root or not _slots.acquire(blocking=False):
         raise HTTPException(503, "Capture control unavailable")
     try:
-        status = capture_status(root, enable)
+        status = capture_status(root, enable, dataset=dataset)
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise HTTPException(503, "Capture control unavailable") from exc
     finally:
@@ -49,16 +47,31 @@ def _control(response, enable=None):
     return status
 
 
-@router.get("/status")
+@router.get("/hidden-states/status")
 def status(response: Response):
     return _control(response)
 
 
-@router.post("/start")
+@router.post("/hidden-states/start")
 def start(response: Response):
     return _control(response, True)
 
 
-@router.post("/stop")
+@router.post("/hidden-states/stop")
 def stop(response: Response):
     return _control(response, False)
+
+
+@router.get("/dataset/status")
+def dataset_status(response: Response):
+    return _control(response, dataset=True)
+
+
+@router.post("/dataset/start")
+def dataset_start(response: Response):
+    return _control(response, True, dataset=True)
+
+
+@router.post("/dataset/stop")
+def dataset_stop(response: Response):
+    return _control(response, False, dataset=True)

@@ -51,7 +51,7 @@ def main():
     cfg = get(manifest["config"]["digest"])
     declare_capture_env(cfg)
     packaging = runpy.run_path(str(ROOT / "xds/prepare_package.py"))
-    paths = (*packaging["REGISTRIES"], packaging["FRONTEND"])
+    paths = (*packaging["REGISTRIES"], packaging["FRONTEND"], *packaging["SERVING"])
     probe = """
 import json
 import sys

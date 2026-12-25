@@ -108,6 +108,23 @@
           请求由 Web
           服务发送。负载高、指标失效或服务离线时自动暂停，恢复后继续。在途请求会继续执行。
         </p>
+        <article>
+          <h2>线上数据与低峰回放</h2>
+          <p>
+            记录共享实例的完整问答 Token
+            ID。回放使用绑定的服务监测负载，每轮处理启动时已有的样本。
+          </p>
+          <div class="row">
+            <button id="recordStart">开始记录</button>
+            <button id="recordStop">停止记录</button>
+            <span id="recordStatus"></span>
+          </div>
+          <div class="row">
+            <button id="replayStart">开始低峰回放</button>
+            <button id="replayStop">停止回放</button>
+            <span id="replayStatus" role="status"></span>
+          </div>
+        </article>
         <form id="dispatch">
           <article>
             <div class="row">

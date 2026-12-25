@@ -13,13 +13,13 @@ POLL = 0.5
 LEASE = 5.0
 
 
-def _write(path, value):
+def _write(path, value, *, permissions=0o644):
     temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
     try:
         with temp:
             # The private control directory limits access. Some NFS servers ignore
             # setgid inheritance when root workers publish heartbeats for a non-root FE.
-            os.fchmod(temp.fileno(), 0o644)
+            os.fchmod(temp.fileno(), permissions)
             json.dump(value, temp)
         os.replace(temp.name, path)
     finally:
@@ -41,10 +41,12 @@ def _command(directory):
     return command
 
 
-def capture_status(root, enable=None):
+def capture_status(root, enable=None, *, mode="direct", generation=None, dataset=False):
     """Publish a command atomically and report acknowledgements from live writers."""
     directory = Path(root) / ".hs-control"
-    directory.mkdir(mode=0o770, exist_ok=True)
+    if dataset:
+        directory = directory / "dataset"
+    directory.mkdir(mode=0o770, parents=True, exist_ok=True)
     with (directory / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         workers = {}
@@ -59,12 +61,29 @@ def capture_status(root, enable=None):
             except FileNotFoundError:
                 continue
         command = _command(directory)
+        current = command.get("mode", "direct")
+        if generation is not None and generation != command["generation"]:
+            raise ValueError("Capture generation changed")
+        if (
+            enable
+            and command["enabled"]
+            and current != mode
+            and set(command["targets"]) & workers.keys()
+        ):
+            raise ValueError("Stop the active capture mode first")
+        if (
+            enable
+            and mode == "replay"
+            and any(not w.get("replay_capable") for w in workers.values())
+        ):
+            raise ValueError("Upgrade all capture workers before replay")
         if enable is True and (not workers or any(w["failed"] for w in workers.values())):
             raise ValueError("Capture workers unavailable")
         if enable is not None:
             targets = sorted(workers) if enable else command["targets"]
             if command["enabled"] != enable or command["targets"] != targets:
                 command = {"generation": uuid.uuid4().hex, "targets": targets, "enabled": enable}
+                command["mode"] = mode if enable else current
                 _write(directory / "command.json", command)
         targets = set(command["targets"])
         desired = command["enabled"]
@@ -99,6 +118,7 @@ def capture_status(root, enable=None):
             state = "enabled" if desired else "disabled"
         return dict(
             state=state,
+            mode=command.get("mode", "direct"),
             workers=len(workers),
             confirmed=confirmed,
             generation=command["generation"],
@@ -109,11 +129,14 @@ def capture_status(root, enable=None):
 class WorkerControl:
     """Only the background thread touches shared storage. A stalled read expires locally."""
 
-    def __init__(self, root, writer):
+    def __init__(self, root, writer, *, dataset=False):
         self.directory = root / ".hs-control"
+        if dataset:
+            self.directory = self.directory / "dataset"
         self.identity = uuid.uuid4().hex
         self.writer = writer
         self.until = 0.0
+        self.replay_prefix = ""
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -139,12 +162,20 @@ class WorkerControl:
                             and not self.writer.disabled
                             and not self.writer.closed
                         )
+                        self.replay_prefix = (
+                            "hsr_" + command["generation"] + "_"
+                            if command.get("mode") == "replay"
+                            else ""
+                        )
                         self.until = start + LEASE if enabled else 0.0
                         drained = self.writer.inflight == 0
                     # Stop is acknowledged after all admitted batches have finished writing.
                     generation = command["generation"] if enabled or drained else None
                     report = dict(
-                        generation=generation, enabled=enabled, failed=self.writer.disabled
+                        generation=generation,
+                        enabled=enabled,
+                        failed=self.writer.disabled,
+                        replay_capable=True,
                     )
                     if report != last_report or start >= heartbeat:
                         _write(path, report)

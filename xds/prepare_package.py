@@ -11,6 +11,11 @@ ENGINE_SOURCE = HERE / "vllm_xds/vllm_xds_engine" / ENGINE
 PATCH = HERE / "vllm_xds/vllm_xds_patch/register_hidden_states.patch"
 FRONTEND = Path("xds/frontend/frontend_executor.py")
 FRONTEND_PATCH = HERE / "frontend/register_capture.patch"
+DATASET_PATCH = HERE / "vllm_xds/vllm_xds_engine/register_dataset.patch"
+SERVING = (
+    Path("vllm_xds_engine/task_executor/vllm_inference_task_executor.py"),
+    Path("vllm_xds_engine/entrypoints/openai/chat_completion/serving.py"),
+)
 REGISTRIES = (
     Path("vllm_xds_patch/patch/__init__.py"),
     Path("vllm_xds_patch/patch_registration.py"),
@@ -22,11 +27,15 @@ def overlay(sources):
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         inputs = (*REGISTRIES, FRONTEND) if FRONTEND in sources else REGISTRIES
+        if any(path in sources for path in SERVING):
+            inputs += SERVING
         for path in inputs:
             target = stage / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(sources[path])
         patches = [(stage / "xds", "-p1", FRONTEND_PATCH)] if FRONTEND in sources else []
+        if SERVING[0] in sources:
+            patches.append((stage, "-p1", DATASET_PATCH))
         ray, spawn = (sources[path] for path in REGISTRIES)
         # Source-built XDS releases also register this plugin at other valid locations.
         registered = (
@@ -45,7 +54,16 @@ def overlay(sources):
                 subprocess.run([*command, "--forward"], cwd=cwd, check=True, stdout=subprocess.PIPE)
         files = {path: (stage / path).read_bytes() for path in inputs}
     files[ENGINE] = ENGINE_SOURCE.read_bytes()
-    for module in ("__init__.py", "api.py", "config.py", "control.py", "writer.py", "xds_hs.py"):
+    for module in (
+        "__init__.py",
+        "api.py",
+        "config.py",
+        "control.py",
+        "writer.py",
+        "xds_hs.py",
+        "dataset.py",
+        "replay.py",
+    ):
         files[Path("xds/hs_capture") / module] = (HERE / "hs_capture" / module).read_bytes()
     return files
 
@@ -54,8 +72,9 @@ def prepare(packages: Path, output: Path) -> None:
     if output.exists():
         raise FileExistsError(output)
     sources = {path: (packages / path).read_bytes() for path in REGISTRIES}
-    if (packages / FRONTEND).is_file():
-        sources[FRONTEND] = (packages / FRONTEND).read_bytes()
+    for path in (FRONTEND, *SERVING):
+        if (packages / path).is_file():
+            sources[path] = (packages / path).read_bytes()
     files = overlay(sources)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "packages"
