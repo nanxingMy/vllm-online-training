@@ -246,6 +246,8 @@ async function refreshReplay() {
       state.message +
       " · 本轮已验证 " +
       state.saved +
+      " 条 · 去重 " +
+      (state.deduplicated || 0) +
       " 条 · 跳过 " +
       state.skipped +
       " 条 · 层数据不完整 " +

@@ -14,6 +14,10 @@ POLL = 0.5
 LEASE = 5.0
 
 
+class ReplayConfigurationError(ValueError):
+    """No unambiguous capture configuration is available for this round."""
+
+
 def _write(path, value, *, permissions=0o644):
     temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
     try:
@@ -80,6 +84,24 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
             raise ValueError("Upgrade all capture workers before replay")
         if enable is True and (not workers or any(w["failed"] for w in workers.values())):
             raise ValueError("Capture workers unavailable")
+        # Only report a configuration shared by all live workers.
+        fields = ("model", "version") if dataset else ("layers",)
+        settings = {}
+        for field in fields:
+            values = [worker.get(field) for worker in workers.values()]
+            if values and all(value == values[0] for value in values):
+                settings[field] = values[0]
+        if enable and not dataset:
+            layers = settings.get("layers")
+            if (
+                not isinstance(layers, list)
+                or not layers
+                or any(type(i) is not int or i < 1 for i in layers)
+                or layers != sorted(set(layers))
+            ):
+                raise ReplayConfigurationError(
+                    "采集端层号缺失或不一致，请检查各 worker 的版本和层配置"
+                )
         if enable is not None:
             targets = sorted(workers) if enable else command["targets"]
             if (
@@ -122,6 +144,7 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
         else:
             state = "enabled" if desired else "disabled"
         return dict(
+            **settings,
             state=state,
             mode=mode,
             workers=len(workers),
@@ -183,6 +206,10 @@ class WorkerControl:
                         failed=self.writer.disabled,
                         replay_protocol=2,
                     )
+                    if self.dataset:
+                        report.update(model=self.writer.model, version=self.writer.version)
+                    else:
+                        report["layers"] = self.writer.layers
                     if report != last_report or start >= heartbeat:
                         _write(path, report)
                         last_report = report

@@ -64,15 +64,15 @@ for item in manifest["samples"]:
 
 ### 线上数据与低峰回放
 
-在「推理采集」上方点击「开始记录」，记录完成后点击「停止记录」。待记录端关闭并显示条数后点击「开始低峰回放」。页面显示绑定服务、当前进度和本轮验证数。Web 使用 `HS_REPLAY_SERVICE` 绑定的监测服务，Prefill 通过共享目录领取任务。详见[配置及操作](../README.md#从线上问答到低峰回放)。
+在「推理采集」上方点击「开始记录」，记录完成后点击「停止记录」。待记录端关闭并显示条数后点击「开始低峰回放」。页面显示绑定服务、进度、本轮验证数和去重数。Web 使用 `HS_REPLAY_SERVICE` 绑定的监测服务，Prefill 通过共享目录领取任务。详见[配置及操作](../README.md#从线上问答到低峰回放)。
 
 | Web 接口 | 功能 |
 |---|---|
 | POST /api/dataset/start、POST /api/dataset/stop | 使用 JSON 空对象，开启或停止记录原始问答 |
 | POST /api/replay/start、POST /api/replay/stop | 使用 JSON 空对象，启动低峰回放或停止派发 |
-| GET /api/replay | 查看记录端、采集端、任务和本轮验证数 |
+| GET /api/replay | 查看记录端、采集端、实际层号 `layers`、本轮验证数 `saved` 和去重数 `deduplicated` |
 
-回放样本保留完整问答的 N 个输入位置。审核时选择 `verified/replay_<key>.safetensors`。原始记录位于 `dataset/<key>.json`。页面「数据集」中的训练清单单独管理已审核样本。
+上述路由由 Web 后端的 [register_replay](backend/sender/replay.py) 注册，默认端口为 `8765`。回放样本保留完整问答的 N 个输入位置。审核时选择 `verified/replay_<key>_<digest>.safetensors`，旧文件也可继续使用。详见[回放去重与换层补采](../README.md#回放去重与换层补采)。原始记录位于 `dataset/<key>.json`。页面「数据集」中的训练清单单独管理已审核样本。
 
 ### JSONL 分段发送
 

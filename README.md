@@ -9,7 +9,7 @@
 | 还没有数据集 | 点击「开始记录」，等待业务问答完成，再点击「停止记录」 |
 | 已有 JSONL | 先开启记录，再[分段发送](console/README.md#jsonl-分段发送)到绑定的模型实例，发送完成后停止记录 |
 | 共享目录已有 `dataset/*.json` | 直接点击「开始低峰回放」，无需再次发送用户请求 |
-| 已有 `verified/replay_<key>.safetensors` | 在「样本库」审核，再到「数据集」导出带 SHA-256 的训练清单 |
+| 已有 `verified/replay_*.safetensors` | 在「样本库」审核，再到「数据集」导出带 SHA-256 的训练清单 |
 
 > **记录范围与性能。** 问答记录覆盖本实例符合条件的请求，包括同一时间的其他业务流量。Token ID 可以还原文本。回放与业务共享 GPU，取消在途回放仍可能影响业务延迟。
 
@@ -22,7 +22,9 @@ flowchart TD
     D -.记录开关开启.-> Q[有界 CPU 队列]
     Q --> Data[(dataset 问答 Token ID)]
     Web[Web 后端] --> Load{业务连续空闲 5 秒且资源达标}
-    Data -->|读取待处理记录| Web
+    Data -->|模型、版本和问答 ID| Dedup{当前层组合已有结果或本轮已尝试}
+    Dedup -->|是| Skip[跳过重复记录]
+    Dedup -->|否| Web
     Load -->|否| Wait[暂停派发] --> Load
     Load -->|是| Job[共享目录中的单条回放任务]
     Data -->|按样本键读取原始 ID| Engine
@@ -42,8 +44,18 @@ flowchart TD
 1. 按 [XDS 合入说明](xds/README.md) 安装采集包、管理接口和记录补丁。让 Web 的 `HS_ROOT` 与本实例的 `VLLM_HS_DIR` 指向同一共享目录。每套部署使用独立目录，Web 和引擎使用能互读私有文件的同一服务身份。目录必须支持文件锁、原子重命名和跨机时间同步。
 2. 在 [Web 启动配置](#启动-web-前端) 中设置 `HS_SERVICES`，将 `HS_REPLAY_SERVICE` 设为该目录对应的服务名，例如 `export HS_REPLAY_SERVICE=xds1017`。服务绑定由 Web 进程读取，页面上的普通 JSONL 发送节点选择仅用于其他任务。
 3. 在「推理采集 → 线上数据与低峰回放」点击「开始记录」，等到「记录中」再发请求。点击「停止记录」，等待队列写完，核对记录条数。只记录完整的单候选文本输出，支持流式增量和非流式累计返回。分离部署跳过 Prefill 占位输出。队列满、请求中断或写入失败可能缺样。
-4. 点击「开始低峰回放」。每轮扫描启动时已有的记录，跳过已有验证文件或模型不匹配的样本。只有配置了 `replay_max_tokens` 才额外按长度筛选，默认不截断问答。仅在所有在线采集端确认回放模式后派发。Web 一次派发一条，任务领取有效期为 5 秒。引擎核对模型、版本目录名和本轮标识，以原始输入 ID 加输出 ID 作为 prompt，使用唯一 cache salt 和 `max_tokens=1`。新增的预测 token 不进入训练样本。
+4. 点击「开始低峰回放」。每轮扫描启动时已有的记录，按[问答内容和采集层去重](#回放去重与换层补采)，跳过模型不匹配的样本。只有配置了 `replay_max_tokens` 才额外按长度筛选，默认不截断问答。仅在所有在线采集端确认回放模式后派发。Web 一次派发一条，任务领取有效期为 5 秒。引擎核对模型、版本目录名和本轮标识，以原始输入 ID 加输出 ID 作为 prompt，使用唯一 cache salt 和 `max_tokens=1`。新增的预测 token 不进入训练样本。
 5. 「停止回放」停止派发、撤销未领取任务，并请求取消在途回放。已完成前向且进入校验的样本仍可完成校验。回放完成或失败后自动关闭本轮采集。重新开启时可重试未通过校验的记录。问答记录有独立开关，回放经过单独的引擎调用，不会生成新的问答记录。
+
+### 回放去重与换层补采
+
+Web 对模型名、版本目录名、`prompt_token_ids`、`output_token_ids` 和实际采集层号求 SHA-256。输入和回答分别参与计算。请求 UUID、时间戳、结束原因不参与。同一实例共享目录内，每个组合每轮最多派发一次。计算摘要和查找历史结果都在 Web 端执行。
+
+- **重复记录和重启**。Web 每轮从 `verified/` 重建索引，命中时核对文件格式、Token ID 和层号。已有结果会跳过，即使新记录的 UUID 不同。原始记录保留，历史重复文件不会自动删除。
+- **停止、失败和重试**。校验通过后才原子发布结果。只有分片、取消或缺层时，下一轮可重新派发。删除该组合的全部验证结果后也可以重采。前向完成后、文件发布前异常退出，下一轮可能再次计算。
+- **换层**。按 XDS 原流程更新 `VLLM_HS_LAYERS` 并重启。Web 自动读取解析后的层号，例如深度 40 时 `36,37,38,last` 与 `36,37,38,40` 等价。换到不同层组合会重算整条问答，另存新文件。切回原层组合会复用原结果。
+- **模型版本**。记录端在线时，Web 根据心跳筛选匹配当前模型和版本的记录。Prefill 领取时仍核对模型和版本。版本取模型目录末级名称。若原地替换权重且名称、版本都不变，请使用新的版本目录或独立的共享目录。
+- **升级**。同步更新 Web 和各 worker 的 [hs_capture/control.py](xds/hs_capture/control.py)。采集端通过已有心跳报告层号，记录端报告模型和版本，无需新增环境变量。旧 worker 缺少层号或各 worker 层号不一致时，启动返回 HTTP 409，不下发回放任务。
 
 ### 回放服务配置
 
@@ -94,7 +106,9 @@ export HS_MODEL=DeepSeek-V4.1-Flash-1017
 
 ### 回放接口与状态
 
-日常操作使用 Web 接口。所有 Web POST 请求都发送 JSON 空对象 `{}`。两个开关独立，停止回放不会停止问答记录。
+**回放接口在 Web 管理服务，默认地址为 `http://127.0.0.1:8765`，可通过 `HS_PORT` 修改。** [Web 路由定义](console/backend/sender/replay.py) 中的 `register_replay` 由 [register_jobs](console/backend/sender/__init__.py) 注册。XDS 的 [FastAPI 路由](xds/hs_capture/api.py) 在推理服务端口提供状态查询和紧急停止。XDS 的 OpenAPI 文档只展示该服务自己的路由。
+
+以下 Web POST 请求都发送 JSON 空对象 `{}`。两个开关独立，停止回放不会停止问答记录。
 
 | Web 接口 | 操作 | 如何确认 |
 |---|---|---|
@@ -108,7 +122,8 @@ export HS_MODEL=DeepSeek-V4.1-Flash-1017
 
 | 计数 | 含义 | 处理建议 |
 |---|---|---|
-| `skipped` | 模型不匹配或超过可选长度上限 | 核对 `replay_model` 和 `replay_max_tokens` |
+| `deduplicated` | 已有验证结果或本轮已尝试的重复记录数 | 查看 `layers` 确认当前层号，记录总数 `count` 保留重复项 |
+| `skipped` | 模型或版本不匹配，或超过可选长度上限 | 核对 `replay_model` 和 `replay_max_tokens` |
 | `cancelled` | 本轮取消的回放 | 原记录保留，空闲后重新启动回放 |
 | `incomplete` | 目标层缺少有效位置 | 检查模型版本、回放补丁和 `computed_mask`，缺行样本不会发布 |
 
@@ -134,7 +149,7 @@ curl -fsS "$ADMIN/api/replay"
 
 - `dataset/<key>.json` 保存请求 ID、模型、版本目录名、完成时间、结束原因、`prompt_token_ids` 和 `output_token_ids`。Token ID 可还原文本，按原始问答限制访问。训练需要区分 prompt 和回答时，可按同一 key 读取输入长度。
 - `replay/` 用于任务领取和确认，`spool/` 存放分片。混合批次只复制本轮回放的 Prefill 行。Web 对齐原始 Token ID，检查位置连续、所有层有效、数值有限且每行非零。
-- **训练读取 `verified/replay_<key>.safetensors`**。张量排列为 `[完整问答 token 数, 层数, hidden size]`。按下一 token 训练时使用前 N−1 行预测第 2 至 N 个 token。
+- **训练读取 `verified/replay_<key>_<digest>.safetensors`**。`key` 是实际派发的记录 UUID，`digest` 是 64 位十六进制去重摘要。旧的 `verified/replay_<key>.safetensors` 仍可用于训练。Web 依靠对应的原始 JSON 识别旧文件，请保留原始记录且不要原地改写。张量排列为 `[完整问答 token 数, 层数, hidden size]`。按下一 token 训练时使用前 N−1 行预测第 2 至 N 个 token。
 
 DeepSeek-V4.1 的 decoder replay 优化可能只计算部分后层的末尾窗口。引擎补丁在各 TP rank 的模型状态初始化后包装 `add_request`，先调用原方法，只有回放标记 `extra_args.hs_replay` 与内部请求 ID 对应时才对该槽位设置 `_keeps_rows_np=True`。普通请求及槽位复用沿用原方法。保留原生分块 Prefill，不开启 `prompt_logprobs`。该适配依赖当前版本的私有字段，其他模型或不兼容版本沿用原生计算。即使原始 Token ID 完整，也应检查 `computed_mask`。缺行时 Web 保留原始记录、累计 `incomplete` 并继续下一条，只有完整样本才写入 `verified/`。
 
@@ -146,7 +161,7 @@ DeepSeek-V4.1 的 decoder replay 优化可能只计算部分后层的末尾窗�
 |---|---|---|
 | 计算与拷贝 | 复用原始前向，Prefill 和 Decode 按批次复制指定层输出 | 先记录 Token ID，稍后额外执行完整 Prefill。相同位置和精度下总字节数接近，通常有更少的拷贝调用 |
 | 业务影响 | 长输入的拷贝可能增加首 token 延迟，逐步拷贝可能影响输出 token 间隔 | 把额外计算移到空闲时段。新请求仍可能与在途回放竞争 Prefill 资源 |
-| 完整性 | 前缀缓存、队列溢出和启停边界可能导致缺行 | 按记录重试，校验每个输入位置。已有同一 key 的验证文件就会跳过，换层重采应使用独立目录并准备对应原始记录 |
+| 完整性 | 前缀缓存、队列溢出和启停边界可能导致缺行 | 按记录重试，校验每个输入位置。按问答、模型版本和实际层号跳过已验证组合，换层重采保留旧结果 |
 | 训练用途 | 保留业务推理当次执行产生的层表示 | 生成完整问答的逐位置训练样本。Prefill 与 Decode 的计算内核可能产生数值差异 |
 
 **对齐示例。** 若原请求共 53 个 token，旧版在线导出器保留 52 行（位置 0–51），因为最后一个生成 token 通常没有再作为模型输入。把全部 53 个 token 送入 Prefill 回放时，可以得到 53 个输入位置的状态。用于下一 token 预测时，应将位置 0–51 的状态与位置 1–52 的 token 对齐，回放额外生成的那个 token 不属于原回答。[请求导出逻辑](tools/export_request.py) · [样本校验逻辑](tools/assemble.py)

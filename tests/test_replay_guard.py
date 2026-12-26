@@ -84,7 +84,7 @@ class GuardTests(unittest.TestCase):
                 patch("console.backend.sender.replay.idle", return_value=False),
                 self.assertRaises(ReplayCancelled),
             ):
-                replay.dispatch("a" * 32, [1, 2], "gen", Mock())
+                replay.dispatch(SimpleNamespace(key="a" * 32), "gen", Mock())
             self.assertFalse(list(replay.directory.iterdir()))
 
 
@@ -159,7 +159,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             patch("console.backend.sender.replay.verify") as verify,
         ):
             task = asyncio.create_task(
-                asyncio.to_thread(replay.dispatch, "a" * 32, [1], self.job["generation"], monitor)
+                asyncio.to_thread(
+                    replay.dispatch, SimpleNamespace(key="a" * 32), self.job["generation"], monitor
+                )
             )
             try:
                 async with asyncio.timeout(3):

@@ -15,6 +15,7 @@ from safetensors import safe_open
 
 from console.backend import create_app
 from console.backend.sender.replay import Replay, idle, verify
+from console.backend.sender.replay_samples import ReplaySample
 from hs_capture.config import CaptureConfig
 from hs_capture.control import capture_status
 from hs_capture.dataset import DatasetWriter
@@ -54,18 +55,27 @@ class ReplayTests(unittest.TestCase):
                 patch.object(replay, "dispatch", return_value=True) as dispatch,
                 patch("console.backend.sender.replay.capture_status"),
             ):
-                replay.run(monitor, "test", Mock())
+                replay.run(monitor, "test", Mock(), (1,), "v1")
             self.assertEqual(replay.saved, expected)
             self.assertEqual(replay.skipped, 1 - expected)
             if expected:
-                dispatch.assert_called_once_with("a" * 32, prompt + [2], "test", monitor)
+                dispatch.assert_called_once_with(
+                    ReplaySample.from_record("a" * 32, record, (1,)), "test", monitor
+                )
 
     def test_incomplete_layers_do_not_block_next_sample(self):
         directory = self.root / "dataset"
         directory.mkdir()
         for key in ("a", "b"):
             (directory / (key * 32 + ".json")).write_text(
-                json.dumps(dict(model="model", prompt_token_ids=[1], output_token_ids=[2]))
+                json.dumps(
+                    dict(
+                        model="model",
+                        version="v1",
+                        prompt_token_ids=[1],
+                        output_token_ids=[ord(key)],
+                    )
+                )
             )
         replay = Replay(self.root)
         with (
@@ -73,7 +83,7 @@ class ReplayTests(unittest.TestCase):
             patch.object(replay, "dispatch", side_effect=[IncompleteLayerCoverage(), True]),
             patch("console.backend.sender.replay.capture_status"),
         ):
-            replay.run(SimpleNamespace(service={"model": "model"}), "test", Mock())
+            replay.run(SimpleNamespace(service={"model": "model"}), "test", Mock(), (1,), "v1")
         self.assertEqual((replay.incomplete, replay.saved, replay.skipped), (1, 1, 0))
 
     def test_delta_and_cumulative_record_only_final(self):
@@ -105,7 +115,9 @@ class ReplayTests(unittest.TestCase):
         capture_status(self.root)
         directory = self.root / ".hs-control"
         (directory / "one.worker").write_text(
-            json.dumps(dict(enabled=False, generation="", failed=False, replay_protocol=2))
+            json.dumps(
+                dict(enabled=False, generation="", failed=False, replay_protocol=2, layers=[1])
+            )
         )
         control = capture_status(self.root, True, mode="replay")
         with self.assertRaises(ValueError):
@@ -156,11 +168,18 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(json.loads(f.metadata()["request_ids"]), [rid + "-worker"])
             self.assertEqual(f.get_tensor("token_ids").tolist(), [1, 2])
         (self.root / "replay").mkdir()
-        with self.assertRaises(ValueError):
-            verify(self.root, "sample", rid, [2, 1])
+        key = "a" * 32
+        record = dict(model="m", version="v1", prompt_token_ids=[1], output_token_ids=[2])
+        sample = ReplaySample.from_record(key, record, (1,))
+        for wrong in (
+            ReplaySample.from_record(key, record, (2,)),
+            ReplaySample.from_record(key, record | {"output_token_ids": [3]}, (1,)),
+        ):
+            with self.assertRaises(ValueError):
+                verify(self.root, wrong, rid)
         self.assertFalse(list((self.root / "verified").iterdir()))
-        verify(self.root, "sample", rid, [1, 2])
-        self.assertTrue((self.root / "verified/replay_sample.safetensors").is_file())
+        verify(self.root, sample, rid)
+        self.assertTrue((self.root / "verified" / sample.filename).is_file())
 
     def test_web_stop_while_busy_never_dispatches(self):
         services = self.root / "services.json"
@@ -179,7 +198,7 @@ class ReplayTests(unittest.TestCase):
         dataset = self.root / "dataset"
         dataset.mkdir()
         (dataset / ("a" * 32 + ".json")).write_text(
-            json.dumps(dict(model="m", prompt_token_ids=[1], output_token_ids=[2]))
+            json.dumps(dict(model="m", version="v1", prompt_token_ids=[1], output_token_ids=[2]))
         )
         with (
             patch.dict(os.environ, HS_SERVICES=str(services), HS_REPLAY_SERVICE="node"),
@@ -200,6 +219,10 @@ class ReplayTests(unittest.TestCase):
             wait_for(lambda: capture_status(self.root)["state"] == "disabled")
             self.assertEqual(api.post("/api/replay/start", json={}).status_code, 202)
             wait_for(lambda: idle_probe.called)
+            status = api.get("/api/replay").json
+            self.assertEqual(status["layers"], [1])
+            self.assertEqual(status["deduplicated"], 0)
+            self.assertEqual(api.post("/xds/v1/hidden-states/start", json={}).status_code, 404)
             self.assertEqual(api.post("/api/replay/start", json={}).status_code, 409)
             self.assertEqual(api.post("/api/replay/stop", json={}).status_code, 202)
             wait_for(lambda: not api.get("/api/replay").json["running"])

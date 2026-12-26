@@ -15,13 +15,21 @@ class CaptureRestartTests(unittest.TestCase):
             directory = root / ".hs-control"
             old = directory / "old.worker"
             old.write_text(
-                json.dumps(dict(replay_protocol=2, generation="", enabled=False, failed=False))
+                json.dumps(
+                    dict(replay_protocol=2, layers=[1], generation="", enabled=False, failed=False)
+                )
             )
             generation = capture_status(root, True, mode="replay")["generation"]
             self.assertEqual((directory / "command.json").stat().st_mode & 0o777, 0o644)
             old.write_text(
                 json.dumps(
-                    dict(replay_protocol=2, generation=generation, enabled=True, failed=False)
+                    dict(
+                        replay_protocol=2,
+                        layers=[1],
+                        generation=generation,
+                        enabled=True,
+                        failed=False,
+                    )
                 )
             )
             self.assertEqual(capture_status(root)["state"], "enabled")
@@ -29,7 +37,13 @@ class CaptureRestartTests(unittest.TestCase):
             new = directory / "new.worker"
             new.write_text(
                 json.dumps(
-                    dict(replay_protocol=2, generation=generation, enabled=False, failed=False)
+                    dict(
+                        replay_protocol=2,
+                        layers=[1],
+                        generation=generation,
+                        enabled=False,
+                        failed=False,
+                    )
                 )
             )
             result = capture_status(root)

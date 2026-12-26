@@ -11,14 +11,14 @@ import uuid
 from http.client import HTTPException
 
 from flask import jsonify
-from safetensors import safe_open
 
-from hs_capture.control import _write, capture_status
+from hs_capture.control import ReplayConfigurationError, _write, capture_status
 from hs_capture.replay import LEASE_SECONDS
 from tools.assemble import IncompleteLayerCoverage, assemble
 
 from .client import call
 from .monitor import MAX_AGE, number
+from .replay_samples import ReplaySample, verified_index
 
 log = logging.getLogger(__name__)
 
@@ -54,16 +54,15 @@ def idle(monitor):
         return False
 
 
-def verify(root, key, rid, tokens):
+def verify(root, sample, rid):
     directory = root / "verified"
     directory.mkdir(exist_ok=True)
-    target = directory / f"replay_{key}.safetensors"
+    target = directory / sample.filename
     tmp = root / "replay" / (rid + ".tmp")
     try:
-        assemble(root / "spool", [], len(tokens), tmp, response_id=rid)
-        with safe_open(tmp, framework="pt") as sample:
-            if sample.get_tensor("token_ids").tolist() != tokens:
-                raise ValueError("Replay token IDs changed")
+        assemble(root / "spool", [], len(sample.tokens), tmp, response_id=rid)
+        if not sample.matches(tmp):
+            raise ValueError("Replay token IDs or layers changed")
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
@@ -82,7 +81,7 @@ class Replay:
         self.running = False
         self.message = "未启动"
         self.saved = 0
-        self.skipped = 0
+        self.skipped = self.deduplicated = 0
         self.incomplete = self.cancelled = 0
 
     def start(self, monitor):
@@ -94,13 +93,21 @@ class Replay:
             status = None
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                dataset = capture_status(self.root, dataset=True)
+                model = monitor.service.get("replay_model", monitor.service["model"])
+                version = dataset.get("version")
+                if dataset["workers"] and (dataset.get("model") != model or not version):
+                    raise ReplayConfigurationError("请核对记录端的模型、版本和 replay_model")
                 status = capture_status(self.root, True, mode="replay")
                 self.stop.clear()
-                self.saved = self.skipped = self.incomplete = self.cancelled = 0
+                self.saved = self.skipped = self.deduplicated = 0
+                self.incomplete = self.cancelled = 0
                 self.running = True
                 self.message = "等待采集端确认"
                 threading.Thread(
-                    target=self.run, args=(monitor, status["generation"], lease), daemon=True
+                    target=self.run,
+                    args=(monitor, status["generation"], lease, tuple(status["layers"]), version),
+                    daemon=True,
                 ).start()
             except Exception:
                 self.running = False
@@ -109,29 +116,39 @@ class Replay:
                     capture_status(self.root, False, generation=status["generation"])
                 raise
 
-    def run(self, monitor, generation, lease):
+    def run(self, monitor, generation, lease, layers, version):
         try:
+            verified = verified_index(self.root, layers, self.stop)
+            seen = set()
+            model = monitor.service.get("replay_model", monitor.service["model"])
             for path in sorted((self.root / "dataset").glob("*.json")):
                 key = path.stem
                 if self.stop.is_set():
                     break
                 if not re.fullmatch("[a-f0-9]{32}", key) or path.is_symlink():
                     continue
-                if (self.root / "verified" / f"replay_{key}.safetensors").exists():
-                    continue
                 record = json.loads(path.read_text())
-                if record["model"] != monitor.service.get("replay_model", monitor.service["model"]):
+                if record["model"] != model or (version and record["version"] != version):
                     self.skipped += 1
                     continue
-                tokens = record["prompt_token_ids"] + record["output_token_ids"]
                 limit = monitor.service.get("replay_max_tokens")
-                if limit is not None and len(tokens) > limit:
+                if (
+                    limit is not None
+                    and len(record["prompt_token_ids"]) + len(record["output_token_ids"]) > limit
+                ):
                     self.skipped += 1
+                    continue
+                sample = ReplaySample.from_record(key, record, layers)
+                # Cancelled and incomplete samples are eligible again in the next round.
+                duplicate = sample.digest in seen
+                seen.add(sample.digest)
+                if duplicate or any(sample.matches(p) for p in verified.get(sample.digest, ())):
+                    self.deduplicated += 1
                     continue
                 if not self.admit(monitor, generation):
                     break
                 try:
-                    if not self.dispatch(key, tokens, generation, monitor):
+                    if not self.dispatch(sample, generation, monitor):
                         break
                 except ReplayCancelled:
                     self.cancelled += 1
@@ -172,10 +189,14 @@ class Replay:
             self.stop.wait(1)
         return False
 
-    def dispatch(self, key, tokens, generation, monitor):
+    def dispatch(self, sample, generation, monitor):
         attempt = uuid.uuid4().hex
         job = dict(
-            protocol=2, key=key, generation=generation, attempt=attempt, expires=time.time() + 5
+            protocol=2,
+            key=sample.key,
+            generation=generation,
+            attempt=attempt,
+            expires=time.time() + 5,
         )
         pending = self.directory / "pending.json"
         done = self.directory / (attempt + ".done")
@@ -229,7 +250,7 @@ class Replay:
         self.message = "正在校验"
         for attempt_number in range(10):
             try:
-                verify(self.root, key, f"hsr_{generation}_{attempt}", tokens)
+                verify(self.root, sample, f"hsr_{generation}_{attempt}")
                 return True
             except IncompleteLayerCoverage:
                 raise
@@ -257,6 +278,8 @@ def register_replay(app, root, monitors):
                 message=replay.message,
                 saved=replay.saved,
                 skipped=replay.skipped,
+                deduplicated=replay.deduplicated,
+                layers=capture.get("layers"),
                 incomplete=replay.incomplete,
                 cancelled=replay.cancelled,
                 capture=capture["state"],
@@ -287,6 +310,8 @@ def register_replay(app, root, monitors):
         try:
             replay.start(monitor)
             return jsonify(running=True), 202
+        except ReplayConfigurationError as exc:
+            return jsonify(error=str(exc)), 409
         except (OSError, ValueError, KeyError, TypeError):
             return jsonify(error="请检查当前采集模式、实例和共享目录"), 409
 

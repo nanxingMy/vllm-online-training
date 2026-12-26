@@ -96,7 +96,7 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，只有低峰回放可以启用采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[运行时启停](../README.md#运行时启停)。
+配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，只有低峰回放可以启用采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[回放接口与状态](../README.md#回放接口与状态)。
 
 如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
 
@@ -108,6 +108,10 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 在部署 values 的 `workerGroups.taskExecutorGroup-card.hsDataset` 下填写 `hostPath` 和 `mountPath`，分别对应宿主机已有的共享目录和容器内的可写目录。`mountPath` 与 `VLLM_HS_DIR` 填同一个值。补丁在 card 模式下给每个 Prefill 和 Decode 追加卷和挂载，保留原有列表。省略 `hsDataset` 即使用原来的挂载。升级旧镜像时先部署新采集代码，再移除旧的请求筛选配置，以免旧 worker 在重启后采集普通请求。
 
 ### Kubernetes XDS 管理接口
+
+`/api/replay`、`/api/replay/start` 和 `/api/replay/stop` 由独立的 [Web 管理服务](../console/backend/sender/replay.py) 注册，默认端口为 `8765`。XDS 侧保留 `/xds/v1/hidden-states/status` 和 `/xds/v1/hidden-states/stop`。回放任务通过共享目录派发。
+
+升级[回放去重](../README.md#回放去重与换层补采)时同步更新 Web 和各 worker 的 [control.py](hs_capture/control.py)。后台心跳增加采集层号和记录端的模型、版本。无需修改推理代码、路由和启动参数。
 
 35 的 `pipeline-east4-d2` 中，`ray-svc` 将请求转发给 `frontend-executor` Pod。以 Pod 内安装的 Python 包目录为起点，启停接口的调用路径如下。
 
