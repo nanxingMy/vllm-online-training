@@ -31,7 +31,7 @@ def apply_patch(cwd, strip, patch):
         subprocess.run([*command, "--forward"], cwd=cwd, check=True, stdout=subprocess.PIPE)
 
 
-def overlay(sources):
+def overlay(sources, *, patcher=apply_patch):
     """Patch copies of this image's registries, preserving its existing XDS patches."""
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
@@ -56,7 +56,7 @@ def overlay(sources):
         if not registered:
             patches.append((stage, "-p3", PATCH))
         for cwd, strip, patch in patches:
-            apply_patch(cwd, strip, patch)
+            patcher(cwd, strip, patch)
         files = {path: (stage / path).read_bytes() for path in inputs}
     files[ENGINE] = ENGINE_SOURCE.read_bytes()
     for module in (

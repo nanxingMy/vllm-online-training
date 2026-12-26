@@ -110,6 +110,34 @@ def register_subprocess_patches():
         self.assertIn("无需修改", self.run_cli())
         self.assertEqual(updated, self.snapshot())
 
+    def test_partly_applied_patches_and_missing_module(self):
+        before = self.snapshot()
+        self.run_cli()
+        expected = self.snapshot()
+        self.module.unlink()
+        actor = self.engine / "task_executor/vllm_inference_task_executor.py"
+        actor.write_bytes(before[actor])
+        ray = self.registry / "patch/__init__.py"
+        ray.write_bytes(expected[ray].replace(b'    "XDSHiddenStates",\n', b""))
+        spawn = self.registry / "patch_registration.py"
+        spawn.write_bytes(before[spawn] + b"    _apply_patch_safely(XDSHiddenStates)\n")
+        partial = self.snapshot()
+        self.assertIn("4 个文件", self.run_cli("--dry-run"))
+        self.assertEqual(partial, self.snapshot())
+        self.assertIn("4 个文件", self.run_cli())
+        self.assertEqual(expected, self.snapshot())
+        self.assertIn("无需修改", self.run_cli())
+
+    def test_custom_edit_inside_registration_block_is_not_overwritten(self):
+        self.run_cli()
+        self.module.unlink()
+        self.frontend.write_bytes(
+            self.frontend.read_bytes().replace(b"capture_router", b"custom_router")
+        )
+        partial = self.snapshot()
+        self.run_cli(fail=True)
+        self.assertEqual(partial, self.snapshot())
+
     def test_conflicts_and_missing_sources_leave_tree_unchanged(self):
         self.write(self.module, "# mine\n")
         original = self.snapshot()
@@ -160,6 +188,12 @@ def register_subprocess_patches():
         self.assertNotIn("hs-control", template.read_text())
         self.assertIn("2 个文件", self.run_cli("--with-chart"))
         self.assertIn("hs-control", template.read_text())
+        expected = template.read_bytes()
+        partial = template.read_text().splitlines(keepends=True)
+        del partial[2:6]
+        template.write_text("".join(partial))
+        self.assertIn("1 个文件", self.run_cli("--with-chart"))
+        self.assertEqual(template.read_bytes(), expected)
         self.assertIn("无需修改", self.run_cli("--with-chart"))
         self.assertEqual((self.chart / "values.yaml").read_text(), "existing: true\n")
 

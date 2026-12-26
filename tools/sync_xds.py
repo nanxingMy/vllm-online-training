@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,33 @@ def lf(data):
     return data.replace(b"\r\n", b"\n")
 
 
+def apply_hunks(cwd, strip, patch):
+    """Replay each independent insertion from our adapter diffs in the staging tree."""
+    data = lf(patch.read_bytes())
+    sections = re.split(rb"(?m)^(?=diff --git |--- a/)", data)
+    count = 0
+    with tempfile.TemporaryDirectory() as temp:
+        part = Path(temp) / patch.name
+        for section in sections:
+            if not section.startswith(b"--- a/"):
+                continue
+            header, *hunks = re.split(rb"(?m)^(?=@@ -)", section)
+            if (
+                not hunks
+                or len(header.splitlines()) != 2
+                or not header.splitlines()[1].startswith(b"+++ b/")
+            ):
+                raise ValueError(f"无法识别补丁 {patch.name}")
+            for hunk in hunks:
+                if b"\n-" in hunk:
+                    raise ValueError(f"{patch.name} 包含删除操作，需手动检查")
+                part.write_bytes(header + hunk)
+                adapter.apply_patch(cwd, strip, part)
+                count += 1
+    if count == 0:
+        raise ValueError(f"补丁为空或格式不匹配 {patch.name}")
+
+
 def plan(args):
     root = args.target.resolve(strict=True)
     vllm = locate(
@@ -102,9 +130,10 @@ def plan(args):
         if data is None:
             raise ValueError(f"缺少 {target(key).relative_to(root)}")
         sources[key] = lf(data)
-    files = adapter.overlay(sources)
+    files = adapter.overlay(sources, patcher=apply_hunks)
     for key, marker in (
         (adapter.REGISTRIES[0], b'manager.register("XDSHiddenStates",'),
+        (adapter.REGISTRIES[1], b"class XDSHiddenStates:"),
         (adapter.REGISTRIES[1], b"_apply_patch_safely(XDSHiddenStates)"),
         (adapter.SERVING[0], b"attach(self)"),
         (adapter.SERVING[1], b"recorder.observe("),
@@ -155,7 +184,7 @@ def plan(args):
             ):
                 key = Path("templates") / name
                 (stage / key).write_bytes(lf(read(root, base / key)))
-                adapter.apply_patch(stage, "-p5", adapter.HERE / CHART / patch)
+                apply_hunks(stage, "-p5", adapter.HERE / CHART / patch)
                 add(base / key, (stage / key).read_bytes())
     return changes
 
