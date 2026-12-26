@@ -2,7 +2,6 @@ import json
 import os
 import re
 import sqlite3
-import time
 import uuid
 from contextlib import closing
 from datetime import UTC, datetime
@@ -10,8 +9,6 @@ from functools import lru_cache
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, request
-
-from hs_capture.control import capture_status
 
 from .decoders import profiles_from_env
 from .samples import fingerprint, inspect_file
@@ -50,28 +47,6 @@ def create_app(*, root=None, state=None, profiles=None):
             and not isinstance(request.get_json(), dict)
         ):
             abort(400)
-
-    @app.get("/api/capture", defaults={"enable": None})
-    @app.post("/api/capture/stop", defaults={"enable": False})
-    def capture(enable):
-        try:
-            status = capture_status(ROOT, enable)
-            if enable is not None:
-                generation = status["generation"]
-                deadline = time.monotonic() + 2
-                while status["state"] in {"starting", "stopping"} and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                    status = capture_status(ROOT)
-                    if status["generation"] != generation:
-                        return jsonify(status), 409
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return jsonify(error=str(exc)), 503
-        code = 200
-        if status["state"] == "unavailable":
-            code = 503
-        elif enable is not None and status["state"] in {"partial", "starting", "stopping"}:
-            code = 202
-        return jsonify(status), code
 
     @app.get("/")
     def home():

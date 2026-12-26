@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import queue
 import tempfile
 import threading
@@ -22,6 +21,7 @@ from hs_capture.dataset import DatasetWriter
 from hs_capture.replay import claim
 from hs_capture.writer import BatchWriter
 from hs_capture.xds_hs import Capture
+from tests.xds_server import frontend
 from tools.assemble import IncompleteLayerCoverage
 
 
@@ -55,7 +55,7 @@ class ReplayTests(unittest.TestCase):
                 patch.object(replay, "dispatch", return_value=True) as dispatch,
                 patch("console.backend.sender.replay.capture_status"),
             ):
-                replay.run(monitor, "test", Mock(), (1,), "v1")
+                replay.process(monitor, "test", (1,), "v1")
             self.assertEqual(replay.saved, expected)
             self.assertEqual(replay.skipped, 1 - expected)
             if expected:
@@ -83,7 +83,7 @@ class ReplayTests(unittest.TestCase):
             patch.object(replay, "dispatch", side_effect=[IncompleteLayerCoverage(), True]),
             patch("console.backend.sender.replay.capture_status"),
         ):
-            replay.run(SimpleNamespace(service={"model": "model"}), "test", Mock(), (1,), "v1")
+            replay.process(SimpleNamespace(service={"model": "model"}), "test", (1,), "v1")
         self.assertEqual((replay.incomplete, replay.saved, replay.skipped), (1, 1, 0))
 
     def test_delta_and_cumulative_record_only_final(self):
@@ -182,26 +182,13 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue((self.root / "verified" / sample.filename).is_file())
 
     def test_web_stop_while_busy_never_dispatches(self):
-        services = self.root / "services.json"
-        services.write_text(
-            json.dumps(
-                {
-                    "node": dict(
-                        model="m",
-                        url="http://localhost/chat",
-                        metrics="/resources",
-                        replay_instant_metrics="/load",
-                    )
-                }
-            )
-        )
         dataset = self.root / "dataset"
         dataset.mkdir()
         (dataset / ("a" * 32 + ".json")).write_text(
             json.dumps(dict(model="m", version="v1", prompt_token_ids=[1], output_token_ids=[2]))
         )
         with (
-            patch.dict(os.environ, HS_SERVICES=str(services), HS_REPLAY_SERVICE="node"),
+            frontend(self.root) as calls,
             patch("hs_capture.control.POLL", 0.01),
             patch("console.backend.sender.replay.idle", return_value=False) as idle_probe,
         ):
@@ -229,6 +216,13 @@ class ReplayTests(unittest.TestCase):
             wait_for(lambda: capture_status(self.root)["state"] == "disabled")
             self.assertFalse((self.root / "replay/pending.json").exists())
             self.assertFalse((self.root / "spool").exists())
+            self.assertEqual(
+                [action for method, action in calls if method == "POST"], ["start", "stop"]
+            )
+            self.assertIn(
+                ("GET", "status"),
+                calls[calls.index(("POST", "start")) + 1 : calls.index(("POST", "stop"))],
+            )
 
     def test_native_metrics_fail_closed(self):
         monitor = Mock(service={"replay_instant_metrics": "/metrics"})

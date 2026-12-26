@@ -96,7 +96,7 @@ PYTHON
 
 Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
 
-配置目录和层号后，worker 默认关闭采集。Web 管理端发布实例级启停命令，只有低峰回放可以启用采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[回放接口与状态](../README.md#回放接口与状态)。
+配置目录和层号后，worker 默认关闭采集。Web 通过 HTTP 调用 XDS 前端，由前端发布实例级启停命令，只有低峰回放可以采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[回放接口与状态](../README.md#回放接口与状态)。
 
 如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
 
@@ -109,7 +109,15 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 
 ### Kubernetes XDS 管理接口
 
-`/api/replay`、`/api/replay/start` 和 `/api/replay/stop` 由独立的 [Web 管理服务](../console/backend/sender/replay.py) 注册，默认端口为 `8765`。XDS 侧保留 `/xds/v1/hidden-states/status` 和 `/xds/v1/hidden-states/stop`。回放任务通过共享目录派发。
+`/api/replay`、`/api/replay/start` 和 `/api/replay/stop` 由独立的 [Web 管理服务](../console/backend/sender/replay.py) 注册，默认端口为 `8765`。Web 自动调用下列 XDS 接口，回放任务仍通过共享目录派发。相对上一版只需在 XDS 包中更新 [api.py](hs_capture/api.py) 和 [control.py](hs_capture/control.py)，同步更新所有前端和 worker，已有路由注册补丁不变。
+
+| XDS 接口 | 职责 |
+|---|---|
+| `POST /xds/v1/hidden-states/start` | 只允许 `mode=replay`，收到 `202` 后查询状态。单独开启不会调度任何推理 |
+| `GET /xds/v1/hidden-states/status` | 返回 `replay_only`、`generation`、层号和 worker 确认情况，Web 管理的会话还有 `expires_at` |
+| `POST /xds/v1/hidden-states/stop` | Web 提交当前 `generation` 关闭本轮，过期轮次返回 409。管理员可用空请求紧急关闭 |
+
+Web 调用启动接口时传 `{"mode":"replay","managed":true}`，随后每 10 秒携带本轮 `generation` 续期。失联 30 秒后 worker 自动停用。旧 worker 不支持自动到期时，XDS 拒绝 Web 管理的回放。直接手工调用 `start` 传 `{}` 仅用于接口验证，不设定时限，验证结束请手动关闭。
 
 升级[回放去重](../README.md#回放去重与换层补采)时同步更新 Web 和各 worker 的 [control.py](hs_capture/control.py)。后台心跳增加采集层号和记录端的模型、版本。无需修改推理代码、路由和启动参数。
 
@@ -118,7 +126,7 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 | Pod 内的相对路径 | 职责 |
 |---|---|
 | `xds/frontend/frontend_executor.py` | 在注册 `models_router` 后导入 `xds.hs_capture.api.router`，以已有的 `_FE_ROUTE_PREFIX`（`/xds/v1`）注册路由。 |
-| `xds/hs_capture/api.py` | 定义 `/hidden-states` 路由组，处理 `GET /status` 和紧急停止 `POST /stop` 并校验管理令牌。 |
+| `xds/hs_capture/api.py` | 定义 `/hidden-states` 和 `/dataset` 两组启停及状态接口，校验管理令牌。 |
 | `xds/hs_capture/control.py` | 前端通过 `capture_status` 发布命令、汇总确认。Prefill 和 Decode Pod 内的 `WorkerControl` 读取命令并回报状态。 |
 | `xds/hs_capture/writer.py` | 写入器根据本地开关决定是否接收新批次，停止时排空已接收的写入。 |
 
@@ -130,7 +138,7 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 
 1. 将 [路由注册补丁](frontend/register_capture.patch) 和采集包一起出包。使用 `prepare_package.py` 时会自动接入镜像中已有的 `frontend_executor.py`。仅含推理 worker 的旧镜像可继续构建采集包。
 2. 在 XDS 源码根目录应用 [前端挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-frontend.patch)。将 `feTemplate.hsDataset.hostPath` 和 `mountPath` 设为该实例 worker 的宿主共享目录和容器目录。预先在共享目录下创建 `.hs-control`，仅允许前端及 worker 的服务用户或共享组访问和写入目录；共享的 `lock` 文件需允许两者打开写入。前端只挂载此控制子目录。
-3. 在部署的命名空间生成管理令牌，并将下方条目合并到原有 `feTemplate.containerEnv`。令牌仅提供给前端和有权启停采集的调用方。
+3. 在部署的命名空间生成管理令牌，并将下方条目合并到原有 `feTemplate.containerEnv`。将同一个 Secret 作为 `XDS_HS_CONTROL_TOKEN` 注入 Web 后端。令牌仅提供给前端和有权启停采集的调用方。
 
 ```bash
 kubectl -n "$NS" create secret generic xds-hs-control --from-file=token=<(openssl rand -hex 32 | tr -d '\n')
@@ -156,8 +164,11 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "$DATASET/status"
 
 API="$XDS_URL/xds/v1/hidden-states"
 curl -sS -H "Authorization: Bearer $TOKEN" "$API/status"
-# 仅在需要紧急停止时调用
-curl -sS -X POST -H "Authorization: Bearer $TOKEN" "$API/stop"
+# 日常使用仅调用 Web。下列命令仅供独立验证新版 XDS，先确认 status 返回 replay_only=true
+# curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' "$API/start"
+# curl -fsS -H "Authorization: Bearer $TOKEN" "$API/status"
+# 验证完成或需要紧急停止时调用
+# curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$API/stop"
 ```
 
 新 worker 默认关闭，只接受低峰回放命令。启动回放和正常停止使用 [Web 回放接口](../README.md#回放接口与状态)。XDS 的紧急停止会撤销采集许可，可能导致当前 Web 任务因控制命令变更而结束。收到 `202` 后轮询 `status`，直至 `state=disabled` 且 `confirmed == workers`，并检查 Web 的 `running=false`。问答记录独立控制。

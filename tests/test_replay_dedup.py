@@ -1,7 +1,6 @@
 """Replay an on-disk dataset through the Web API with a CPU-only Prefill stand-in."""
 
 import json
-import os
 import tempfile
 import time
 import unittest
@@ -14,8 +13,11 @@ from safetensors.torch import save_file
 from console.backend import create_app
 from console.backend.sender.replay import Replay
 from console.backend.sender.replay_samples import ReplaySample
-from hs_capture.control import _write
+from hs_capture.config import CaptureConfig
+from hs_capture.control import _write, capture_status
 from hs_capture.replay import claim
+from hs_capture.writer import BatchWriter
+from tests.xds_server import frontend
 
 
 class ReplayDedupTests(unittest.TestCase):
@@ -29,11 +31,10 @@ class ReplayDedupTests(unittest.TestCase):
         self.record = dict(model="m", version="v1", prompt_token_ids=[1, 2], output_token_ids=[3])
         self.store("b")
         self.store("c")
-        services = self.root / "services.json"
-        _write(services, {"node": dict(model="m", url="http://localhost/chat", metrics="/load")})
-        self.enterContext(
-            patch.dict(os.environ, HS_SERVICES=str(services), HS_REPLAY_SERVICE="node")
-        )
+        self.calls = self.enterContext(frontend(self.root))
+        self.enterContext(patch("hs_capture.control.POLL", 0.01))
+        self.writer = None
+        self.addCleanup(self.close_writer)
         self.enterContext(patch.object(Replay, "admit", return_value=True))
         self.worker = dict(generation="", failed=False, enabled=False, replay_protocol=2)
 
@@ -43,8 +44,18 @@ class ReplayDedupTests(unittest.TestCase):
             self.record | {"request_id": key} | changes,
         )
 
+    def close_writer(self):
+        if self.writer:
+            self.writer.close()
+            self.writer.control.thread.join(1)
+
     def start(self, layers, version):
-        _write(self.control / "capture.worker", self.worker | {"layers": layers})
+        self.close_writer()
+        self.writer = BatchWriter(CaptureConfig(self.root, tuple(layers)), {}, 0)
+        deadline = time.monotonic() + 2
+        while not (self.control / (self.writer.control.identity + ".worker")).exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
         _write(
             self.control / "dataset/record.worker", self.worker | {"model": "m", "version": version}
         )
@@ -91,6 +102,8 @@ class ReplayDedupTests(unittest.TestCase):
                 self.root / "replay" / (attempt + ".done"), dict(ok=not cancel, cancelled=cancel)
             )
         self.assertEqual(status["message"], "本轮已完成")
+        self.assertEqual(capture_status(self.root)["state"], "disabled")
+        self.assertEqual(self.calls.count(("POST", "start")), self.calls.count(("POST", "stop")))
         self.assertEqual(attempts, status["saved"] + status["cancelled"])
         return attempts, status["deduplicated"], status["skipped"]
 

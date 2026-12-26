@@ -12,10 +12,15 @@ from pathlib import Path
 
 POLL = 0.5
 LEASE = 5.0
+REPLAY_LEASE = 30.0
 
 
 class ReplayConfigurationError(ValueError):
     """No unambiguous capture configuration is available for this round."""
+
+
+class CaptureGenerationChanged(ValueError):
+    """The requested capture session is no longer current."""
 
 
 class DatasetOptionsError(ValueError):
@@ -68,7 +73,7 @@ def _command(directory, *, dataset=False):
         or not all(isinstance(worker, str) for worker in command["targets"])
     ):
         raise ValueError("Invalid capture command")
-    if dataset and command["enabled"] and time.time() >= command.get("expires_at", float("inf")):
+    if "expires_at" in command and time.time() >= command["expires_at"]:
         command.update(enabled=False, stop_reason="duration_seconds")
     # Workers may encounter a command left by an older frontend during upgrades.
     if not dataset and (
@@ -122,7 +127,9 @@ def reserve_dataset_slot(directory, generation, timestamp):
         return True
 
 
-def capture_status(root, enable=None, *, mode=None, generation=None, dataset=False, options=None):
+def capture_status(
+    root, enable=None, *, mode=None, generation=None, dataset=False, options=None, managed=False
+):
     """Publish a command atomically and report acknowledgements from live writers."""
     if enable and not dataset and mode != "replay":
         raise ValueError("Hidden states require an explicit replay session")
@@ -148,7 +155,7 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
                 continue
         command = _command(directory, dataset=dataset)
         if generation is not None and generation != command["generation"]:
-            raise ValueError("Capture generation changed")
+            raise CaptureGenerationChanged("Capture generation changed")
         if (
             enable
             and mode == "replay"
@@ -183,13 +190,31 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
                 command = updated
         elif enable is not None:
             targets = sorted(workers) if enable else command["targets"]
-            if (
+            changed = (
                 command["enabled"] != enable
                 or command["targets"] != targets
                 or command.get("mode") != mode
-            ):
-                command = {"generation": uuid.uuid4().hex, "targets": targets, "enabled": enable}
-                command["mode"] = mode
+            )
+            if enable and managed:
+                if any(w.get("replay_lease") is not True for w in workers.values()):
+                    raise ReplayConfigurationError("请升级所有采集 worker 以支持回放超时关闭")
+                if generation is not None:
+                    # A delayed renewal must never re-arm a stopped or expired session.
+                    if changed or "expires_at" not in command:
+                        raise CaptureGenerationChanged("Replay lease expired or workers changed")
+                elif (
+                    command["enabled"]
+                    and "expires_at" in command
+                    and not set(command["targets"]).isdisjoint(workers)
+                ):
+                    raise ReplayConfigurationError("已有 Web 正在管理本轮回放")
+            if changed:
+                command = dict(
+                    generation=uuid.uuid4().hex, targets=targets, enabled=enable, mode=mode
+                )
+            if enable and managed:
+                command["expires_at"] = time.time() + REPLAY_LEASE
+            if changed or (enable and managed):
                 _write(directory / "command.json", command)
         targets = set(command["targets"])
         desired = command["enabled"]
@@ -227,6 +252,8 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
             for field in ("expires_at", "reserved", "stop_reason"):
                 if field in command:
                     settings[field] = command[field]
+        elif command["enabled"] and "expires_at" in command:
+            settings["expires_at"] = command["expires_at"]
         return dict(
             **settings,
             state=state,
@@ -284,10 +311,10 @@ class WorkerControl:
                         until = start + LEASE if enabled else 0.0
                         if self.dataset:
                             self.session = command if enabled else None
-                            if enabled and "expires_at" in command:
-                                until = min(
-                                    until, time.monotonic() + command["expires_at"] - time.time()
-                                )
+                        if enabled and "expires_at" in command:
+                            until = min(
+                                until, time.monotonic() + command["expires_at"] - time.time()
+                            )
                         self.until = until
                         drained = self.writer.inflight == 0
                     # Stop is acknowledged after all admitted batches have finished writing.
@@ -305,7 +332,7 @@ class WorkerControl:
                             dataset_protocol=getattr(self.writer, "dataset_protocol", 0),
                         )
                     else:
-                        report["layers"] = self.writer.layers
+                        report.update(layers=self.writer.layers, replay_lease=True)
                     if report != last_report or start >= heartbeat:
                         _write(path, report)
                         last_report = report

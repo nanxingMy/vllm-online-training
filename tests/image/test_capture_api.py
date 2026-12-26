@@ -24,15 +24,43 @@ class CaptureRouterTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(os.environ, {"VLLM_HS_DIR": tmp, "XDS_HS_CONTROL_TOKEN": "test-only"}),
         ):
-            self.assertEqual(api.post(path + "/start").status_code, 404)
-            self.assertEqual(api.post(path + "/start", headers=headers).status_code, 404)
-            self.assertNotIn(path + "/start", app.openapi()["paths"])
+            self.assertEqual(api.post(path + "/start").status_code, 401)
+            self.assertIn(path + "/start", app.openapi()["paths"])
             self.assertEqual(api.post(path + "/stop").status_code, 401)
             self.assertEqual(api.get(path + "/status").status_code, 401)
             self.assertEqual(api.post("/xds/v1/dataset/start").status_code, 401)
             self.assertFalse((Path(tmp) / ".hs-control").exists())
             self.assertEqual(api.get(path + "/status", headers=headers).status_code, 503)
             self.assertEqual(api.post(path + "/stop", headers=headers).status_code, 503)
+            self.assertEqual(api.post(path + "/start", headers=headers).status_code, 503)
+            worker = Path(tmp, ".hs-control", "one.worker")
+            heartbeat = dict(
+                generation="", enabled=False, failed=False, replay_protocol=2, layers=[1]
+            )
+            worker.write_text(json.dumps(heartbeat))
+            for invalid in ({"mode": "direct"}, {"enabled": True}):
+                self.assertEqual(
+                    api.post(path + "/start", headers=headers, json=invalid).status_code, 422
+                )
+            start = api.post(path + "/start", headers=headers)
+            self.assertEqual(start.status_code, 202)
+            self.assertTrue(start.json()["replay_only"])
+            self.assertEqual(start.json()["mode"], "replay")
+            generation = start.json()["generation"]
+            worker.write_text(json.dumps(dict(heartbeat, enabled=True, generation=generation)))
+            self.assertEqual(api.get(path + "/status", headers=headers).json()["state"], "enabled")
+            self.assertEqual(
+                api.post(path + "/start", headers=headers, json={}).json()["generation"], generation
+            )
+            stale = api.post(path + "/stop", headers=headers, json={"generation": "0" * 32})
+            self.assertEqual(stale.status_code, 409)
+            self.assertEqual(api.get(path + "/status", headers=headers).json()["state"], "enabled")
+            self.assertEqual(
+                api.post(
+                    path + "/stop", headers=headers, json={"generation": generation}
+                ).status_code,
+                202,
+            )
             path = "/xds/v1/dataset"
             self.assertEqual(api.post(path + "/start", headers=headers).status_code, 503)
             worker = Path(tmp, ".hs-control", "dataset", "one.worker")

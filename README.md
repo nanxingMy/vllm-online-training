@@ -1,6 +1,6 @@
 # vLLM Hidden States 低峰回放与训练数据管理
 
-**只有 Web 的 `POST /api/replay/start` 可以启动 Hidden States 采集。** 模型启动后，问答记录和回放都默认关闭。记录期间只保存原始输入和回答的 Token ID。回放时，已部署的 Prefill 引擎重新计算完整问答，只有本轮标记请求的 Prefill 行会写入采集队列。
+**启动低峰回放只需调用 Web 的 `POST /api/replay/start`。** Web 自动通过 HTTP 开启 XDS 的回放采集能力，任务结束时关闭。 模型启动后，问答记录和回放都默认关闭。记录期间只保存原始输入和回答的 Token ID。回放时，已部署的 Prefill 引擎重新计算完整问答，只有本轮标记请求的 Prefill 行会写入采集队列。
 
 首次部署请按 [XDS 接入](xds/README.md) → [回放服务配置](#回放服务配置) → [启动 Web 前端](#启动-web-前端) 操作。已有服务可直接查看[操作步骤](#接入和操作)、[接口与状态](#回放接口与状态)和[压测结果](#完整性与性能验证)。
 
@@ -21,10 +21,13 @@ flowchart TD
     D --> User[回答用户]
     D -.记录开启且请求被抽中.-> Q[有界 CPU 队列]
     Q --> Data[(dataset 问答 Token ID)]
-    Web[Web 后端] --> Load{业务连续空闲 5 秒且资源达标}
+    UserStart[用户启动 Web 回放] --> Web[Web 后端]
+    Web -->|HTTP start| XDS[XDS 开启回放采集]
+    XDS -->|HTTP status 确认全部 worker| Dedup
+    Web -->|结束或取消后 HTTP stop| Close[XDS 关闭回放采集]
     Data -->|模型、版本和问答 ID| Dedup{当前层组合已有结果或本轮已尝试}
     Dedup -->|是| Skip[跳过重复记录]
-    Dedup -->|否| Web
+    Dedup -->|否| Load{业务连续空闲 5 秒且资源达标}
     Load -->|否| Wait[暂停派发] --> Load
     Load -->|是| Job[共享目录中的单条回放任务]
     Data -->|按样本键读取原始 ID| Engine
@@ -82,7 +85,7 @@ Web 对模型名、版本目录名、`prompt_token_ids`、`output_token_ids` 和
 
 ### 回放服务配置
 
-将以下 JSON 保存为仓库根目录的 `services.local.json`，按部署替换地址和模型名。顶层键 `xds1017` 必须匹配 Web 环境变量 `HS_REPLAY_SERVICE`。该键选择监测服务，实际领取任务的引擎由共享目录决定。
+将以下 JSON 保存为仓库根目录的 `services.local.json`，按部署替换地址和模型名。顶层键 `xds1017` 必须匹配 Web 环境变量 `HS_REPLAY_SERVICE`。该键选择监测服务和 XDS 管理接口地址。Web 从 `url` 取协议、主机、端口，再访问 `/xds/v1/hidden-states/*`。实际领取任务的引擎由共享目录决定，两者必须属于同一实例。
 
 ```json
 {
@@ -129,7 +132,37 @@ export HS_MODEL=DeepSeek-V4.1-Flash-1017
 
 ### 回放接口与状态
 
-**回放接口在 Web 管理服务，默认地址为 `http://127.0.0.1:8765`，可通过 `HS_PORT` 修改。** [Web 路由定义](console/backend/sender/replay.py) 中的 `register_replay` 由 [register_jobs](console/backend/sender/__init__.py) 注册。XDS 的 [FastAPI 路由](xds/hs_capture/api.py) 在推理服务端口提供状态查询和紧急停止。XDS 的 OpenAPI 文档只展示该服务自己的路由。
+**回放接口在 Web 管理服务，默认地址为 `http://127.0.0.1:8765`，可通过 `HS_PORT` 修改。** [Web 路由定义](console/backend/sender/replay.py) 中的 `register_replay` 由 [register_jobs](console/backend/sender/__init__.py) 注册。XDS 的 [FastAPI 路由](xds/hs_capture/api.py) 在推理服务端口提供回放采集的开启、状态查询和关闭。XDS 的 OpenAPI 文档只展示该服务自己的路由。
+
+**无需手动先调用 XDS start。** 常规使用只操作 Web。管理端点单独开启时不会执行 Forward，也不会保存普通业务请求的 Hidden States。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant W as Web 管理端
+    participant X as XDS 前端
+    participant P as Prefill 引擎
+    U->>W: POST /api/replay/start
+    W->>X: GET /xds/v1/hidden-states/status
+    X-->>W: replay_only=true
+    W->>X: POST /xds/v1/hidden-states/start
+    X-->>W: generation 和 expires_at
+    W-->>U: 202 已受理
+    W->>X: 轮询 status 等待所有 worker 确认
+    loop 本轮有待处理数据
+        W->>W: 去重，持续空闲 5 秒且资源达标
+        W->>P: 经共享目录派发一条回放任务
+        P-->>W: 分片和执行结果
+        W->>W: 拼接校验并发布完整样本
+    end
+    W->>X: 完成、停止或异常时 POST /xds/v1/hidden-states/stop
+    X-->>W: 排空写入，确认 disabled
+```
+
+- [Web 管理客户端](console/backend/sender/xds_capture.py) 先检查 `replay_only=true`，再请求 `{"mode":"replay","managed":true}`。缺少管理令牌、接口不可用或旧版前端不支持时拒绝回放，不会绕过 XDS 写入采集开关。同步升级所有前端副本后再开放回放。
+- Web 等待最多 30 秒，确认 `state=enabled`、`confirmed=workers>0`、`missing=0`、实际层号有效、共享目录内的轮次与 HTTP 响应一致。等待期间可随时停止。已确认后仍须满足低峰条件才会派发。
+- Web 每 10 秒用本轮 `generation` 调用同一启动接口续期。异常退出或断网时，XDS 的采集授权最迟在最后一次续期后 30 秒到期。单条回放仍使用独立的 3 秒租约。停止和续期均核对轮次，旧轮次不能关闭或重新开启新任务。
+- Web 在结束时请求关闭并等待确认。无法确认时请检查 `GET /api/capture`。直接调用 XDS 紧急停止会撤销当前授权。正常使用 `POST /api/replay/stop` 以便撤销派发并清理在途任务。
 
 以下 Web POST 请求都使用 JSON。开始记录时可指定[采样参数](#问答记录采样与自动停止)，其余操作发送 `{}`。两个开关独立，停止回放不会停止问答记录。
 
@@ -151,7 +184,7 @@ export HS_MODEL=DeepSeek-V4.1-Flash-1017
 | `cancelled` | 本轮取消的回放 | 原记录保留，空闲后重新启动回放 |
 | `incomplete` | 目标层缺少有效位置 | 检查模型版本、回放补丁和 `computed_mask`，缺行样本不会发布 |
 
-**管理与排障。** Web 的 `GET /api/capture` 和 `POST /api/capture/stop` 用于检查 worker 和紧急停用。XDS 保留 `GET /xds/v1/hidden-states/status` 和 `POST /xds/v1/hidden-states/stop`，问答记录仍可通过 `/xds/v1/dataset/{start,stop,status}` 管理。XDS 接口需要 [Bearer 管理令牌](xds/README.md#kubernetes-xds-管理接口)。常规停止应使用 Web 回放接口，以便调度线程完成清理。
+**管理与排障。** Web 的 `GET /api/capture` 和 `POST /api/capture/stop` 通过 HTTP 转发到 XDS 的状态和紧急停用接口。问答记录仍可通过 `/xds/v1/dataset/{start,stop,status}` 管理。XDS 接口需要 [Bearer 管理令牌](xds/README.md#kubernetes-xds-管理接口)。常规停止应使用 Web 回放接口，以便调度线程完成清理。
 
 以下命令按阶段执行，每次确认状态后再继续。
 
@@ -232,11 +265,12 @@ Helm 不会自动展开 `${VLLM_HS_DIR}`，合并配置前用实际挂载目录�
 
 ### 运行时启停
 
-升级前先通过原入口停止旧任务，等待所有 writer 关闭。同步更新 XDS 前端副本、模型 worker 和 Web，再按[回放接口与状态](#回放接口与状态)操作。新版已移除 XDS 和 Web 的直接采集启动入口，worker 也会忽略旧版直接采集命令。
+升级前先通过原入口停止旧任务，等待所有 writer 关闭。同步更新 XDS 前端副本、模型 worker 和 Web，再按[回放接口与状态](#回放接口与状态)操作。新版 XDS 的 `/hidden-states/start` 仅授权回放。Web 不提供 `/api/capture/start`，worker 忽略旧版直接采集命令。
 
 | 现象 | 检查项 |
 |---|---|
-| 启动回放返回 HTTP 400 | 确认 `HS_REPLAY_SERVICE` 匹配服务名，并配置 `metrics` |
+| 启动回放返回 HTTP 400 | 确认 `HS_REPLAY_SERVICE` 匹配服务名，并配置 `metrics` 和 Web 环境变量 `XDS_HS_CONTROL_TOKEN` |
+| 返回 HTTP 502 | 检查 XDS 前端地址、管理令牌、网络及前端服务状态 |
 | 返回 HTTP 409 | 检查重复启动、共享目录锁、目录权限和采集 worker 协议版本 |
 | 持续等待空闲 | 检查监测时间戳、资源阈值及 XDS 的 `current_parallelism`、`prefill_load_token`，两项都需要归零 |
 | `partial` 或 `unavailable` | 查看 `GET /api/capture`，核对共享挂载、worker 心跳、`workers` 和 `confirmed`。每个 TP 组由 rank 0 注册一个 writer |
@@ -293,11 +327,14 @@ ssh -N -L 8765:127.0.0.1:8765 user@web-host
 ```bash
 export HS_SERVICES="./services.local.json"
 export HS_REPLAY_SERVICE=xds1017
+# 从与 XDS 前端相同的 Secret 注入，也可在本机安全输入
+read -rs -p "XDS 管理令牌 " XDS_HS_CONTROL_TOKEN
+export XDS_HS_CONTROL_TOKEN
 export HS_ROOT=./hidden-states
 .venv/bin/python console/app.py
 ```
 
-只做记录时，Web 通过共享控制目录启停记录端。需要回放时，还要能访问模型健康检查和负载指标接口。
+只做记录时，Web 通过共享控制目录启停记录端。需要回放时，Web 要能访问 XDS 管理和负载指标接口。将 [XDS 管理令牌](xds/README.md#kubernetes-xds-管理接口) 注入 Web 进程，勿写入前端页面、推理请求头或配置文件。管理请求使用可信内网或 HTTPS。
 
 | 可选变量 | 默认值或用途 |
 |---|---|
@@ -338,7 +375,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/replay
 
 ## 开发验证
 
-安装控制台依赖后运行 `make check`，需要 uv、Make、Node.js 22.12+ 和 npm。使用 `make format` 统一格式。浏览器联调使用临时数据库、模拟模型服务与合成分片，不调用真实 GPU。
+安装控制台依赖后用 `uv pip install -r tests/requirements.txt` 安装本地 HTTP 联调依赖，再运行 `make check`，需要 uv、Make、Node.js 22.12+ 和 npm。使用 `make format` 统一格式。浏览器联调使用临时数据库、模拟模型服务与合成分片，不调用真实 GPU。
 
 ```bash
 uv pip install playwright

@@ -12,12 +12,14 @@ from console.backend import create_app
 from hs_capture.config import CaptureConfig
 from hs_capture.control import capture_status
 from hs_capture.writer import BatchWriter
+from tests.xds_server import frontend
 
 
 class CaptureApiTests(unittest.TestCase):
     def test_capture_window_across_workers(self):
         with tempfile.TemporaryDirectory() as directory, patch("hs_capture.control.POLL", 0.02):
             root = Path(directory)
+            self.enterContext(frontend(root))
             api = create_app(root=root, state=root / "web", profiles={}).test_client()
 
             def wait_for(predicate):
@@ -47,7 +49,7 @@ class CaptureApiTests(unittest.TestCase):
             self.assertEqual(api.post("/api/capture/start", json={}).status_code, 404)
             writers = [BatchWriter(CaptureConfig(root, (1,)), {}, 0) for _ in range(2)]
             try:
-                wait_for(lambda: status()["workers"] == 2)
+                wait_for(lambda: status().get("workers") == 2)
                 self.assertEqual(status()["state"], "disabled")
                 with patch("torch.empty_like", side_effect=AssertionError("unexpected copy")):
                     submit(writers[0], "hs_" + "0" * 32)

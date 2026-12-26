@@ -16,6 +16,7 @@ from hs_capture.control import (
     DatasetConflict,
     DatasetOptionsError,
     ReplayConfigurationError,
+    _command,
     _write,
     capture_status,
 )
@@ -25,6 +26,7 @@ from tools.assemble import IncompleteLayerCoverage, assemble
 from .client import call
 from .monitor import MAX_AGE, number
 from .replay_samples import ReplaySample, verified_index
+from .xds_capture import CaptureError, XdsCapture
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +87,7 @@ class Replay:
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.running = False
+        self.controller = None
         self.message = "未启动"
         self.saved = 0
         self.skipped = self.deduplicated = 0
@@ -96,7 +99,7 @@ class Replay:
                 raise ValueError("回放任务仍在执行")
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             lease = (self.directory / "lock").open("a")
-            status = None
+            generation = None
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 dataset = capture_status(self.root, dataset=True)
@@ -104,7 +107,8 @@ class Replay:
                 version = dataset.get("version")
                 if dataset["workers"] and (dataset.get("model") != model or not version):
                     raise ReplayConfigurationError("请核对记录端的模型、版本和 replay_model")
-                status = capture_status(self.root, True, mode="replay")
+                self.controller = XdsCapture(monitor.service)
+                generation = self.controller.start()
                 self.stop.clear()
                 self.saved = self.skipped = self.deduplicated = 0
                 self.incomplete = self.cancelled = 0
@@ -112,79 +116,110 @@ class Replay:
                 self.message = "等待采集端确认"
                 threading.Thread(
                     target=self.run,
-                    args=(monitor, status["generation"], lease, tuple(status["layers"]), version),
+                    args=(monitor, generation, lease, version),
                     daemon=True,
                 ).start()
             except Exception:
+                if generation:
+                    self.shutdown(generation)
                 self.running = False
                 lease.close()
-                if status:
-                    capture_status(self.root, False, generation=status["generation"])
                 raise
 
-    def run(self, monitor, generation, lease, layers, version):
+    def shutdown(self, generation):
         try:
-            verified = verified_index(self.root, layers, self.stop)
-            seen = set()
-            model = monitor.service.get("replay_model", monitor.service["model"])
-            for path in sorted((self.root / "dataset").glob("*.json")):
-                key = path.stem
-                if self.stop.is_set():
-                    break
-                if not re.fullmatch("[a-f0-9]{32}", key) or path.is_symlink():
-                    continue
-                record = json.loads(path.read_text())
-                if record["model"] != model or (version and record["version"] != version):
-                    self.skipped += 1
-                    continue
-                limit = monitor.service.get("replay_max_tokens")
-                if (
-                    limit is not None
-                    and len(record["prompt_token_ids"]) + len(record["output_token_ids"]) > limit
-                ):
-                    self.skipped += 1
-                    continue
-                sample = ReplaySample.from_record(key, record, layers)
-                # Cancelled and incomplete samples are eligible again in the next round.
-                duplicate = sample.digest in seen
-                seen.add(sample.digest)
-                if duplicate or any(sample.matches(p) for p in verified.get(sample.digest, ())):
-                    self.deduplicated += 1
-                    continue
-                if not self.admit(monitor, generation):
-                    break
-                try:
-                    if not self.dispatch(sample, generation, monitor):
+            status = self.controller.stop(generation)
+            deadline = time.monotonic() + 5
+            while status["state"] == "stopping" and time.monotonic() < deadline:
+                time.sleep(0.2)
+                status = self.controller.status()
+            if status["state"] != "disabled":
+                raise CaptureError("未确认 XDS 已关闭")
+        except (CaptureError, KeyError):
+            log.exception("Cannot confirm XDS capture shutdown")
+            self.message = "请核对 XDS 采集开关状态"
+
+    def run(self, monitor, generation, lease, version):
+        try:
+            with self.controller.maintain(generation, self.stop):
+                deadline = time.monotonic() + 30
+                while not self.stop.is_set():
+                    layers = self.controller.ready(generation)
+                    if layers:
+                        # The HTTP frontend and this scheduler must share the same instance.
+                        command = _command(self.root / ".hs-control")
+                        if not command["enabled"] or command["generation"] != generation:
+                            raise CaptureError("请核对 HS_ROOT 与 XDS 实例的共享目录")
+                        self.process(monitor, generation, layers, version)
                         break
-                except ReplayCancelled:
-                    self.cancelled += 1
-                    continue
-                except IncompleteLayerCoverage:
-                    self.incomplete += 1
-                    log.warning("Incomplete replay layer coverage for dataset key %s", key)
-                    continue
-                self.saved += 1
+                    if time.monotonic() >= deadline:
+                        raise CaptureError("等待 XDS 采集端确认超时")
+                    self.stop.wait(0.2)
             self.message = "已停止" if self.stop.is_set() else "本轮已完成"
+        except CaptureError as exc:
+            self.message = str(exc)
         except Exception:
             log.exception("Replay paused")
             self.message = "回放失败，请检查服务日志后重试"
         finally:
             try:
                 (self.directory / "pending.json").unlink(missing_ok=True)
-                capture_status(self.root, False, generation=generation)
-            except (OSError, ValueError):
-                self.message = "请核对采集端开关状态"
+            except OSError:
+                self.message = "请核对回放任务目录"
+            try:
+                self.shutdown(generation)
             finally:
                 lease.close()
                 self.running = False
 
-    def admit(self, monitor, generation):
+    def process(self, monitor, generation, layers, version):
+        verified = verified_index(self.root, layers, self.stop)
+        seen = set()
+        model = monitor.service.get("replay_model", monitor.service["model"])
+        for path in sorted((self.root / "dataset").glob("*.json")):
+            key = path.stem
+            if self.stop.is_set():
+                break
+            if not re.fullmatch("[a-f0-9]{32}", key) or path.is_symlink():
+                continue
+            record = json.loads(path.read_text())
+            if record["model"] != model or (version and record["version"] != version):
+                self.skipped += 1
+                continue
+            limit = monitor.service.get("replay_max_tokens")
+            if (
+                limit is not None
+                and len(record["prompt_token_ids"]) + len(record["output_token_ids"]) > limit
+            ):
+                self.skipped += 1
+                continue
+            sample = ReplaySample.from_record(key, record, layers)
+            # Cancelled and incomplete samples are eligible again in the next round.
+            duplicate = sample.digest in seen
+            seen.add(sample.digest)
+            if duplicate or any(sample.matches(p) for p in verified.get(sample.digest, ())):
+                self.deduplicated += 1
+                continue
+            if not self.admit(monitor, generation, layers):
+                break
+            try:
+                if not self.dispatch(sample, generation, monitor):
+                    break
+            except ReplayCancelled:
+                self.cancelled += 1
+                continue
+            except IncompleteLayerCoverage:
+                self.incomplete += 1
+                log.warning("Incomplete replay layer coverage for dataset key %s", key)
+                continue
+            self.saved += 1
+
+    def admit(self, monitor, generation, layers):
         idle_since = None
         while not self.stop.is_set():
-            state = capture_status(self.root, generation=generation)["state"]
-            if state not in {"starting", "enabled"}:
-                raise ValueError("Capture workers unavailable")
-            if state == "enabled" and idle(monitor):
+            if self.controller.ready(generation) != layers:
+                raise CaptureError("采集状态或层号已变更，回放终止")
+            if idle(monitor):
                 idle_since = idle_since or time.monotonic()
                 self.message = "确认连续空闲"
                 if time.monotonic() - idle_since >= 5:
@@ -270,11 +305,32 @@ def register_replay(app, root, monitors):
     replay = Replay(root)
     node = os.getenv("HS_REPLAY_SERVICE")
 
+    def controller():
+        if replay.running:
+            return replay.controller
+        if node not in monitors:
+            raise CaptureError("请配置 HS_REPLAY_SERVICE", 400)
+        return XdsCapture(monitors[node].service)
+
+    @app.get("/api/capture")
+    @app.post("/api/capture/stop")
+    def capture_control():
+        try:
+            if request.method == "GET":
+                return jsonify(controller().status())
+            status = controller().stop()
+            return jsonify(status), 200 if status.get("state") == "disabled" else 202
+        except CaptureError as exc:
+            return jsonify(error=str(exc)), exc.code
+
     @app.get("/api/replay")
     def replay_status():
         try:
             dataset = capture_status(root, dataset=True)
-            capture = capture_status(root)
+            try:
+                capture = controller().status()
+            except CaptureError:
+                capture = {"state": "unavailable", "mode": "replay"}
             count = sum(1 for _ in (root / "dataset").glob("*.json"))
             return jsonify(
                 node=node,
@@ -322,6 +378,8 @@ def register_replay(app, root, monitors):
         try:
             replay.start(monitor)
             return jsonify(running=True), 202
+        except CaptureError as exc:
+            return jsonify(error=str(exc)), exc.code
         except ReplayConfigurationError as exc:
             return jsonify(error=str(exc)), 409
         except (OSError, ValueError, KeyError, TypeError):
