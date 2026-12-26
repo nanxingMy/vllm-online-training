@@ -7,6 +7,30 @@
 | `master_bnt3_deepseek.20261214155315.BNT3.x86_64` | Helm release `xds-cluster` | 3 个运行中的 TE 使用同一镜像摘要，Prefill runner 与补丁要求的源文件摘要相同 |
 | `master_bnt3_glm.20261216222345.BNT3.x86_64` | Helm release `xds`，镜像也携带 `opt/deploy_template/xds_template/k8s/xds-cluster` | 13 个运行中的 TE 使用同一镜像摘要，Prefill runner 与 DeepSeek 一致。取样的 GLM Prefill 使用 PP0 和 PP1，当前采集器要求 PP=1，会跳过这类实例 |
 
+## 自动同步到 XDS 源码仓
+
+在本项目根目录或同步工具包的解压目录执行。需要 Python 3.10+（建议与目标 XDS 的 Python 版本一致）和 GNU patch。Windows 可在 WSL 中运行。无需启动模型、安装 PyTorch 或连接集群。
+
+```bash
+# 假设两个仓库同级，先预览，再写入
+python3 tools/sync_xds.py --target ../XDS --dry-run
+python3 tools/sync_xds.py --target ../XDS
+git -C ../XDS status --short
+git -C ../XDS diff
+```
+
+[脚本](../tools/sync_xds.py) 递归查找包含 `frontend/frontend_executor.py` 和 `__init__.py` 的 XDS 包，以及包含引擎和补丁包的 `vllm_xds` 目录。首次合入新增 8 个 `hs_capture/*.py` 和 1 个 `hidden_states_patch.py`，将 3 个补丁应用到 5 个既有文件。无需再执行下方手工合入步骤。不会修改 vLLM 原始源码、执行构建、提交或推送。
+
+- 多个目录匹配时，用 `--package` 和 `--vllm-xds` 指定相对目标仓根目录的路径。示例中的包位置仅供参考，请以当前分支为准。
+
+  ```bash
+  python3 tools/sync_xds.py --target ../XDS --package inference/xds/xds --vllm-xds inference/vllm_xds
+  ```
+
+- 默认保留部署配置。需要新增共享目录挂载能力时追加 `--with-chart`，可用 `--chart` 指定相对路径。脚本只更新 Ray 和 FE 两个模板，保留 `values.yaml`、模型层号、存储路径和 Secret。实际配置见下方部署说明。
+- 后续更新执行同一命令。已合入的补丁会跳过。完整 Git 历史或独立包中的历史清单可用于识别未改动的旧版适配文件。遇到自定义适配文件默认停止，确认已备份并接受替换后才使用 `--overwrite-adapter`。该参数不强制套用不匹配的注册补丁。
+- 所有补丁先在临时目录检查，再按文件原子替换。预检失败不写入，写入异常时尝试恢复已改文件。建议从干净的工作分支执行，完成后检查新增文件和差异，再按 XDS 原流程出包。
+
 ## 1. 直接合入 XDS 出包
 
 以下路径相对于 **XDS 源码仓库根目录**。采集沿用现有的 `xds_patches = vllm_xds_patch:register_patches` 入口。

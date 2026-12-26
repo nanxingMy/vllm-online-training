@@ -22,6 +22,15 @@ REGISTRIES = (
 )
 
 
+def apply_patch(cwd, strip, patch):
+    """Apply once to a temporary staging tree. Never fuzz context lines."""
+    command = ["patch", "--batch", "--fuzz=0", strip, "-i", str(patch)]
+    if subprocess.run(
+        [*command, "--dry-run", "--reverse", "--force"], cwd=cwd, capture_output=True
+    ).returncode:
+        subprocess.run([*command, "--forward"], cwd=cwd, check=True, stdout=subprocess.PIPE)
+
+
 def overlay(sources):
     """Patch copies of this image's registries, preserving its existing XDS patches."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -47,11 +56,7 @@ def overlay(sources):
         if not registered:
             patches.append((stage, "-p3", PATCH))
         for cwd, strip, patch in patches:
-            command = ["patch", "--batch", "--fuzz=0", strip, "-i", str(patch)]
-            if subprocess.run(
-                [*command, "--dry-run", "--reverse", "--force"], cwd=cwd, capture_output=True
-            ).returncode:
-                subprocess.run([*command, "--forward"], cwd=cwd, check=True, stdout=subprocess.PIPE)
+            apply_patch(cwd, strip, patch)
         files = {path: (stage / path).read_bytes() for path in inputs}
     files[ENGINE] = ENGINE_SOURCE.read_bytes()
     for module in (
