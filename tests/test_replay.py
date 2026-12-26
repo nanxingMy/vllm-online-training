@@ -36,12 +36,12 @@ class ReplayTests(unittest.TestCase):
         writer.lock = threading.Lock()
         writer.inflight = 0
         writer.queue = queue.Queue(maxsize=1)
-        writer.control = SimpleNamespace(enabled=True)
+        writer.control = SimpleNamespace(enabled=True, session={"generation": "test"})
         writer.model = "model"
         writer.version = "v1"
         prompt = [1] * 131072
-        writer.submit("request", prompt, [2], "stop")
-        record = writer.queue.get_nowait()
+        writer.submit("request", prompt, [2], "stop", "test")
+        record, _ = writer.queue.get_nowait()
         directory = self.root / "dataset"
         directory.mkdir()
         (directory / ("a" * 32 + ".json")).write_text(json.dumps(record))
@@ -88,7 +88,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_delta_and_cumulative_record_only_final(self):
         writer = DatasetWriter.__new__(DatasetWriter)
-        writer.control = SimpleNamespace(enabled=True)
+        writer.control = SimpleNamespace(enabled=True, session={"generation": "test"})
         writer.submit = Mock()
         task = SimpleNamespace(task_id="business", request=SimpleNamespace(prompt_token_ids=[1]))
 
@@ -98,11 +98,11 @@ class ReplayTests(unittest.TestCase):
                     choice = SimpleNamespace(token_ids=tokens, finish_reason="stop")
                     yield SimpleNamespace(finished=finished, outputs=[choice])
 
-            return [r async for r in writer.record(results(), task, delta)]
+            return [r async for r in writer.record(results(), task, delta, "test")]
 
         for delta in (False, True):
             self.assertEqual(len(asyncio.run(consume(delta))), 2)
-            writer.submit.assert_called_once_with("business", [1], [2, 3], "stop")
+            writer.submit.assert_called_once_with("business", [1], [2, 3], "stop", "test")
             writer.submit.reset_mock()
 
     def test_single_claim_and_expiry(self):

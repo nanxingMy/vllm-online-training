@@ -10,9 +10,15 @@ import time
 import uuid
 from http.client import HTTPException
 
-from flask import jsonify
+from flask import jsonify, request
 
-from hs_capture.control import ReplayConfigurationError, _write, capture_status
+from hs_capture.control import (
+    DatasetConflict,
+    DatasetOptionsError,
+    ReplayConfigurationError,
+    _write,
+    capture_status,
+)
 from hs_capture.replay import LEASE_SECONDS
 from tools.assemble import IncompleteLayerCoverage, assemble
 
@@ -273,6 +279,7 @@ def register_replay(app, root, monitors):
             return jsonify(
                 node=node,
                 dataset=dataset["state"],
+                recording=dataset,
                 count=count,
                 running=replay.running,
                 message=replay.message,
@@ -288,12 +295,17 @@ def register_replay(app, root, monitors):
         except (OSError, ValueError, KeyError, TypeError):
             return jsonify(error="共享目录不可用"), 503
 
-    @app.post("/api/dataset/<action>")
-    def dataset_control(action):
-        if action not in ("start", "stop"):
-            return jsonify(error="操作无效"), 400
+    @app.get("/api/dataset/status", defaults={"enable": None})
+    @app.post("/api/dataset/start", defaults={"enable": True})
+    @app.post("/api/dataset/stop", defaults={"enable": False})
+    def dataset_control(enable):
         try:
-            return jsonify(capture_status(root, action == "start", dataset=True))
+            options = request.get_json() if enable else None
+            return jsonify(capture_status(root, enable, dataset=True, options=options))
+        except DatasetOptionsError as exc:
+            return jsonify(error=str(exc)), 400
+        except DatasetConflict as exc:
+            return jsonify(error=str(exc)), 409
         except (OSError, ValueError, KeyError, TypeError):
             return jsonify(error="请检查数据记录端及共享目录权限"), 503
 

@@ -11,7 +11,7 @@
 | 共享目录已有 `dataset/*.json` | 直接点击「开始低峰回放」，无需再次发送用户请求 |
 | 已有 `verified/replay_*.safetensors` | 在「样本库」审核，再到「数据集」导出带 SHA-256 的训练清单 |
 
-> **记录范围与性能。** 问答记录覆盖本实例符合条件的请求，包括同一时间的其他业务流量。Token ID 可以还原文本。回放与业务共享 GPU，取消在途回放仍可能影响业务延迟。
+> **记录范围与性能。** 问答记录从本实例符合条件的请求中随机采样，可能包含同时段其他业务流量。未设置采样比例时默认全量记录。Token ID 可以还原文本。回放与业务共享 GPU，取消在途回放仍可能影响业务延迟。
 
 ## 从线上问答到低峰回放
 
@@ -19,7 +19,7 @@
 flowchart TD
     Chat[正常文本请求] --> P[业务 Prefill] --> D[Decode 或混部引擎]
     D --> User[回答用户]
-    D -.记录开关开启.-> Q[有界 CPU 队列]
+    D -.记录开启且请求被抽中.-> Q[有界 CPU 队列]
     Q --> Data[(dataset 问答 Token ID)]
     Web[Web 后端] --> Load{业务连续空闲 5 秒且资源达标}
     Data -->|模型、版本和问答 ID| Dedup{当前层组合已有结果或本轮已尝试}
@@ -43,9 +43,32 @@ flowchart TD
 
 1. 按 [XDS 合入说明](xds/README.md) 安装采集包、管理接口和记录补丁。让 Web 的 `HS_ROOT` 与本实例的 `VLLM_HS_DIR` 指向同一共享目录。每套部署使用独立目录，Web 和引擎使用能互读私有文件的同一服务身份。目录必须支持文件锁、原子重命名和跨机时间同步。
 2. 在 [Web 启动配置](#启动-web-前端) 中设置 `HS_SERVICES`，将 `HS_REPLAY_SERVICE` 设为该目录对应的服务名，例如 `export HS_REPLAY_SERVICE=xds1017`。服务绑定由 Web 进程读取，页面上的普通 JSONL 发送节点选择仅用于其他任务。
-3. 在「推理采集 → 线上数据与低峰回放」点击「开始记录」，等到「记录中」再发请求。点击「停止记录」，等待队列写完，核对记录条数。只记录完整的单候选文本输出，支持流式增量和非流式累计返回。分离部署跳过 Prefill 占位输出。队列满、请求中断或写入失败可能缺样。
+3. 在「推理采集 → 线上数据与低峰回放」设置[采样比例、条数和时长](#问答记录采样与自动停止)，点击「开始记录」，等到「记录中」再发请求。点击「停止记录」，等待队列写完，核对记录条数。只记录完整的单候选文本输出，支持流式增量和非流式累计返回。分离部署跳过 Prefill 占位输出。队列满、请求中断或写入失败可能缺样。
 4. 点击「开始低峰回放」。每轮扫描启动时已有的记录，按[问答内容和采集层去重](#回放去重与换层补采)，跳过模型不匹配的样本。只有配置了 `replay_max_tokens` 才额外按长度筛选，默认不截断问答。仅在所有在线采集端确认回放模式后派发。Web 一次派发一条，任务领取有效期为 5 秒。引擎核对模型、版本目录名和本轮标识，以原始输入 ID 加输出 ID 作为 prompt，使用唯一 cache salt 和 `max_tokens=1`。新增的预测 token 不进入训练样本。
 5. 「停止回放」停止派发、撤销未领取任务，并请求取消在途回放。已完成前向且进入校验的样本仍可完成校验。回放完成或失败后自动关闭本轮采集。重新开启时可重试未通过校验的记录。问答记录有独立开关，回放经过单独的引擎调用，不会生成新的问答记录。
+
+### 问答记录采样与自动停止
+
+Web `POST /api/dataset/start` 和 XDS `POST /xds/v1/dataset/start` 控制同一轮记录，选一个入口调用即可。以下请求按 10% 概率抽取问答，最多分配 10,000 条记录名额，最长持续一小时。任一上限先到就停止记录，用户也可以提前停止。记录结束不会自动开始回放。
+
+```bash
+ADMIN=http://127.0.0.1:8765
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"sample_rate":0.1,"max_samples":10000,"duration_seconds":3600}' \
+  "$ADMIN/api/dataset/start"
+curl -fsS "$ADMIN/api/dataset/status"
+```
+
+| 可选参数 | 取值和默认值 | 作用 |
+|---|---|---|
+| `sample_rate` | 大于 0 且不超过 1，默认 1 | 每个符合条件的请求只抽样一次，流式回答的所有分片共用该决定。实际比例会波动 |
+| `max_samples` | 正整数，默认不限 | 同一共享目录下所有记录 worker 共用本轮上限。重复问答也消耗名额，回放时再去重 |
+| `duration_seconds` | 正整数，默认不限 | 从下发开始命令时计时。worker 自行判断到期，关闭 Web 后仍生效 |
+
+- 发送 `{}` 沿用全量记录，无条数和时长上限。模型启动时仍默认关闭。活动期间重复提交同一配置不会重置计数或延长截止时间。更改配置先停止，等 `state=disabled` 后再启动新一轮。
+- 查看 `GET /api/dataset/status` 或 `GET /api/replay` 的 `recording`。设置时长时返回 `expires_at`（Unix 秒）。`stop_reason` 的 `manual`、`duration_seconds`、`max_samples` 分别表示手动停止、到期、名额用完。停止时已入队的记录仍可写完。
+- 设置条数上限时，后台写入线程在共享锁内先预留名额，再写入问答。推理线程不等待文件锁。`reserved` 是本轮已分配名额，写盘失败或进程退出可能导致实际记录更少。`GET /api/replay` 的 `count` 是历史累计文件数，按 JSON 中的 `dataset_generation` 和状态中的 `generation` 匹配本轮记录。
+- 同步升级 Web 和 [XDS 采集模块](xds/README.md#kubernetes-xds-管理接口)。参数非法时 Web 返回 400，XDS 返回 422。记录中变更参数或有旧 worker 无法执行限制时，新的管理端返回 409。
 
 ### 回放去重与换层补采
 
@@ -108,11 +131,12 @@ export HS_MODEL=DeepSeek-V4.1-Flash-1017
 
 **回放接口在 Web 管理服务，默认地址为 `http://127.0.0.1:8765`，可通过 `HS_PORT` 修改。** [Web 路由定义](console/backend/sender/replay.py) 中的 `register_replay` 由 [register_jobs](console/backend/sender/__init__.py) 注册。XDS 的 [FastAPI 路由](xds/hs_capture/api.py) 在推理服务端口提供状态查询和紧急停止。XDS 的 OpenAPI 文档只展示该服务自己的路由。
 
-以下 Web POST 请求都发送 JSON 空对象 `{}`。两个开关独立，停止回放不会停止问答记录。
+以下 Web POST 请求都使用 JSON。开始记录时可指定[采样参数](#问答记录采样与自动停止)，其余操作发送 `{}`。两个开关独立，停止回放不会停止问答记录。
 
 | Web 接口 | 操作 | 如何确认 |
 |---|---|---|
-| `POST /api/dataset/start` | 开始记录问答 | `dataset=enabled` |
+| `POST /api/dataset/start` | 按可选采样参数开始记录 | 等待 `state=enabled` |
+| `GET /api/dataset/status` | 查看本轮记录配置和状态 | 检查 `state`、`reserved`、`expires_at`、`stop_reason` |
 | `POST /api/dataset/stop` | 停止记录并排空队列 | `dataset=disabled`，检查 `count` |
 | `POST /api/replay/start` | 发起一轮低峰回放 | HTTP 202 表示已受理，查看 `message` 判断是否正在等待空闲 |
 | `POST /api/replay/stop` | 停止派发并请求取消在途回放 | 等待 `running=false` 且 `capture=disabled` |
@@ -147,7 +171,7 @@ curl -fsS "$ADMIN/api/replay"
 
 ### 文件与训练边界
 
-- `dataset/<key>.json` 保存请求 ID、模型、版本目录名、完成时间、结束原因、`prompt_token_ids` 和 `output_token_ids`。Token ID 可还原文本，按原始问答限制访问。训练需要区分 prompt 和回答时，可按同一 key 读取输入长度。
+- `dataset/<key>.json` 保存记录轮次、请求 ID、模型、版本目录名、完成时间、结束原因、`prompt_token_ids` 和 `output_token_ids`。Token ID 可还原文本，按原始问答限制访问。训练需要区分 prompt 和回答时，可按同一 key 读取输入长度。
 - `replay/` 用于任务领取和确认，`spool/` 存放分片。混合批次只复制本轮回放的 Prefill 行。Web 对齐原始 Token ID，检查位置连续、所有层有效、数值有限且每行非零。
 - **训练读取 `verified/replay_<key>_<digest>.safetensors`**。`key` 是实际派发的记录 UUID，`digest` 是 64 位十六进制去重摘要。旧的 `verified/replay_<key>.safetensors` 仍可用于训练。Web 依靠对应的原始 JSON 识别旧文件，请保留原始记录且不要原地改写。张量排列为 `[完整问答 token 数, 层数, hidden size]`。按下一 token 训练时使用前 N−1 行预测第 2 至 N 个 token。
 

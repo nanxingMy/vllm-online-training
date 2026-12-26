@@ -52,3 +52,39 @@ class CaptureRouterTests(unittest.TestCase):
                 json.dumps(dict(failed=False, enabled=False, generation=stop.json()["generation"]))
             )
             self.assertEqual(api.get(path + "/status", headers=headers).json()["state"], "disabled")
+
+    def test_recording_parameters(self):
+        app = FastAPI()
+        app.include_router(router, prefix="/xds/v1")
+        api = TestClient(app)
+        path = "/xds/v1/dataset"
+        headers = {"Authorization": "Bearer test-only"}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"VLLM_HS_DIR": tmp, "XDS_HS_CONTROL_TOKEN": "test-only"}),
+        ):
+            worker = Path(tmp, ".hs-control", "dataset", "one.worker")
+            worker.parent.mkdir(parents=True)
+            worker.write_text(
+                json.dumps(dict(generation="", enabled=False, failed=False, dataset_protocol=1))
+            )
+            options = dict(sample_rate=0.1, max_samples=10000, duration_seconds=3600)
+            self.assertEqual(api.post(path + "/start", json=options).status_code, 401)
+            for invalid in (
+                {"max_samples": 0},
+                {"sample_rate": True},
+                {"duration_seconds": "1"},
+                {"limit": 5},
+            ):
+                response = api.post(path + "/start", headers=headers, json=invalid)
+                self.assertEqual(response.status_code, 422)
+            start = api.post(path + "/start", headers=headers, json=options)
+            self.assertEqual(start.status_code, 202)
+            status = api.get(path + "/status", headers=headers).json()
+            for key, value in options.items():
+                self.assertEqual(status[key], value)
+            self.assertEqual(status["reserved"], 0)
+            self.assertEqual(api.post(path + "/start", headers=headers, json={}).status_code, 409)
+            self.assertEqual(
+                api.post(path + "/stop", headers=headers).json()["stop_reason"], "manual"
+            )

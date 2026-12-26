@@ -18,6 +18,31 @@ class ReplayConfigurationError(ValueError):
     """No unambiguous capture configuration is available for this round."""
 
 
+class DatasetOptionsError(ValueError):
+    """A caller supplied invalid recording limits."""
+
+
+class DatasetConflict(ValueError):
+    """Recording limits cannot be applied safely to this worker group."""
+
+
+def _dataset_options(options):
+    options = {} if options is None else options
+    if not isinstance(options, dict) or options.keys() - {
+        "sample_rate",
+        "max_samples",
+        "duration_seconds",
+    }:
+        raise DatasetOptionsError("仅支持 sample_rate、max_samples 和 duration_seconds")
+    rate = options.get("sample_rate", 1.0)
+    if type(rate) not in (int, float) or not 0 < rate <= 1:
+        raise DatasetOptionsError("sample_rate 必须大于 0 且不超过 1")
+    for name in ("max_samples", "duration_seconds"):
+        if name in options and (type(options[name]) is not int or not 1 <= options[name] < 2**53):
+            raise DatasetOptionsError(f"{name} 必须是正的安全整数")
+    return {"sample_rate": rate, **options}
+
+
 def _write(path, value, *, permissions=0o644):
     temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
     try:
@@ -43,6 +68,8 @@ def _command(directory, *, dataset=False):
         or not all(isinstance(worker, str) for worker in command["targets"])
     ):
         raise ValueError("Invalid capture command")
+    if dataset and command["enabled"] and time.time() >= command.get("expires_at", float("inf")):
+        command.update(enabled=False, stop_reason="duration_seconds")
     # Workers may encounter a command left by an older frontend during upgrades.
     if not dataset and (
         command.get("mode") != "replay" or not re.fullmatch("[a-f0-9]{32}", command["generation"])
@@ -51,10 +78,56 @@ def _command(directory, *, dataset=False):
     return command
 
 
-def capture_status(root, enable=None, *, mode=None, generation=None, dataset=False):
+def _dataset_command(command, workers, enable, options):
+    if not enable:
+        return dict(command, enabled=False, stop_reason="manual", stopped_at=time.time())
+    if (options["sample_rate"] < 1 or len(options) > 1) and any(
+        w.get("dataset_protocol") != 1 for w in workers.values()
+    ):
+        raise DatasetConflict("请先升级所有问答记录端再设置采样或限额")
+    targets = sorted(workers)
+    if command["enabled"] and not set(command["targets"]).isdisjoint(workers):
+        if command["targets"] != targets or command.get("options", {"sample_rate": 1.0}) != options:
+            raise DatasetConflict("本轮正在记录，请先停止再修改参数或记录端")
+        return command
+    result = dict(
+        generation=uuid.uuid4().hex, mode="dataset", enabled=True, targets=targets, options=options
+    )
+    if "duration_seconds" in options:
+        result["expires_at"] = time.time() + options["duration_seconds"]
+    if "max_samples" in options:
+        result["reserved"] = 0
+    return result
+
+
+def reserve_dataset_slot(directory, generation, timestamp):
+    """Reserve before publishing. A crashed writer can lose a slot but cannot exceed the cap."""
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        command = _command(directory, dataset=True)
+        if command["generation"] != generation:
+            return False
+        # Drain records already queued before stop or expiry, within the same budget.
+        if timestamp >= min(
+            command.get("stopped_at", float("inf")), command.get("expires_at", float("inf"))
+        ):
+            return False
+        limit = command["options"]["max_samples"]
+        if command["reserved"] >= limit:
+            return False
+        command["reserved"] += 1
+        if command["reserved"] == limit and command["enabled"]:
+            command.update(enabled=False, stop_reason="max_samples")
+        _write(directory / "command.json", command)
+        return True
+
+
+def capture_status(root, enable=None, *, mode=None, generation=None, dataset=False, options=None):
     """Publish a command atomically and report acknowledgements from live writers."""
     if enable and not dataset and mode != "replay":
         raise ValueError("Hidden states require an explicit replay session")
+    if dataset and enable:
+        options = _dataset_options(options)
     mode = "dataset" if dataset else "replay"
     directory = Path(root) / ".hs-control"
     if dataset:
@@ -102,7 +175,13 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
                 raise ReplayConfigurationError(
                     "采集端层号缺失或不一致，请检查各 worker 的版本和层配置"
                 )
-        if enable is not None:
+        if dataset and enable is not None:
+            if enable or command["enabled"]:
+                updated = _dataset_command(command, workers, enable, options)
+                if updated != command:
+                    _write(directory / "command.json", updated)
+                command = updated
+        elif enable is not None:
             targets = sorted(workers) if enable else command["targets"]
             if (
                 command["enabled"] != enable
@@ -143,6 +222,11 @@ def capture_status(root, enable=None, *, mode=None, generation=None, dataset=Fal
             state = "starting" if desired else "stopping"
         else:
             state = "enabled" if desired else "disabled"
+        if dataset:
+            settings.update(command.get("options", {"sample_rate": 1.0}))
+            for field in ("expires_at", "reserved", "stop_reason"):
+                if field in command:
+                    settings[field] = command[field]
         return dict(
             **settings,
             state=state,
@@ -165,6 +249,7 @@ class WorkerControl:
         self.identity = uuid.uuid4().hex
         self.writer = writer
         self.until = 0.0
+        self.session = None
         self.replay_prefix = ""
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -196,7 +281,14 @@ class WorkerControl:
                             if enabled and command.get("mode") == "replay"
                             else ""
                         )
-                        self.until = start + LEASE if enabled else 0.0
+                        until = start + LEASE if enabled else 0.0
+                        if self.dataset:
+                            self.session = command if enabled else None
+                            if enabled and "expires_at" in command:
+                                until = min(
+                                    until, time.monotonic() + command["expires_at"] - time.time()
+                                )
+                        self.until = until
                         drained = self.writer.inflight == 0
                     # Stop is acknowledged after all admitted batches have finished writing.
                     generation = command["generation"] if enabled or drained else None
@@ -207,7 +299,11 @@ class WorkerControl:
                         replay_protocol=2,
                     )
                     if self.dataset:
-                        report.update(model=self.writer.model, version=self.writer.version)
+                        report.update(
+                            model=self.writer.model,
+                            version=self.writer.version,
+                            dataset_protocol=getattr(self.writer, "dataset_protocol", 0),
+                        )
                     else:
                         report["layers"] = self.writer.layers
                     if report != last_report or start >= heartbeat:

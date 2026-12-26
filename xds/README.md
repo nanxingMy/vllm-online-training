@@ -124,6 +124,8 @@ git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
 
 问答记录使用同一管理令牌和独立的 `/xds/v1/dataset/{start,stop,status}`。请在共享目录下预建 `.hs-control/dataset/` 和其中的 `lock`，沿用父控制目录及其锁文件的用户组与读写权限。FrontendExecutor 只需挂载原有控制目录。引擎与 Web 需能读写共享根下的 `dataset/`、`replay/`、`spool/` 和 `verified/`。详见 [低峰回放设计和操作](../README.md#从线上问答到低峰回放)。
 
+启用[问答采样与自动停止](../README.md#问答记录采样与自动停止)时，同步更新 Web、所有 FrontendExecutor 和 worker。XDS 侧本次仅更新 [api.py](hs_capture/api.py)、[control.py](hs_capture/control.py) 和 [dataset.py](hs_capture/dataset.py)，不添加启动参数。旧版前端可能忽略请求体，升级后请先核对状态中的采样参数。记录端必须有权限在 `.hs-control/dataset/` 内加锁和原子替换控制文件。
+
 独立的 XDS FrontendExecutor 提供以下接口，与推理共用服务地址。每个实例使用独立的数据目录。所有前端副本与 GPU worker 必须访问同一个 `.hs-control` 目录，底层文件系统需要支持共享文件锁和原子重命名，节点时钟需要同步。
 
 1. 将 [路由注册补丁](frontend/register_capture.patch) 和采集包一起出包。使用 `prepare_package.py` 时会自动接入镜像中已有的 `frontend_executor.py`。仅含推理 worker 的旧镜像可继续构建采集包。
@@ -144,6 +146,14 @@ kubectl -n "$NS" create secret generic xds-hs-control --from-file=token=<(openss
 
 ```bash
 TOKEN=$(kubectl -n "$NS" get secret xds-hs-control -o jsonpath='{.data.token}' | base64 -d)
+# 示例按 10% 采样，最多 10000 条或一小时
+DATASET="$XDS_URL/xds/v1/dataset"
+curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sample_rate":0.1,"max_samples":10000,"duration_seconds":3600}' "$DATASET/start"
+curl -fsS -H "Authorization: Bearer $TOKEN" "$DATASET/status"
+# 可提前结束问答记录
+# curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$DATASET/stop"
+
 API="$XDS_URL/xds/v1/hidden-states"
 curl -sS -H "Authorization: Bearer $TOKEN" "$API/status"
 # 仅在需要紧急停止时调用

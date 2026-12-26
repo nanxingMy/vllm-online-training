@@ -64,11 +64,13 @@ for item in manifest["samples"]:
 
 ### 线上数据与低峰回放
 
-在「推理采集」上方点击「开始记录」，记录完成后点击「停止记录」。待记录端关闭并显示条数后点击「开始低峰回放」。页面显示绑定服务、进度、本轮验证数和去重数。Web 使用 `HS_REPLAY_SERVICE` 绑定的监测服务，Prefill 通过共享目录领取任务。详见[配置及操作](../README.md#从线上问答到低峰回放)。
+在「推理采集」上方填写采样比例、最多记录条数和时长（秒），点击「开始记录」。默认比例为 1，条数和时长留空表示不限。达到任一上限后会自动停止，也可提前点击「停止记录」。待记录端关闭并显示条数后点击「开始低峰回放」。页面显示绑定服务、进度、本轮验证数和去重数。Web 使用 `HS_REPLAY_SERVICE` 绑定的监测服务，Prefill 通过共享目录领取任务。详见[配置及操作](../README.md#从线上问答到低峰回放)。
 
 | Web 接口 | 功能 |
 |---|---|
-| POST /api/dataset/start、POST /api/dataset/stop | 使用 JSON 空对象，开启或停止记录原始问答 |
+| POST /api/dataset/start | 可传 `{"sample_rate":0.1,"max_samples":10000,"duration_seconds":3600}`，详见[采样与自动停止](../README.md#问答记录采样与自动停止) |
+| GET /api/dataset/status | 查询本轮采样参数、已分配名额、截止时间和停止原因 |
+| POST /api/dataset/stop | 发送 `{}` 提前停止问答记录 |
 | POST /api/replay/start、POST /api/replay/stop | 使用 JSON 空对象，启动低峰回放或停止派发 |
 | GET /api/replay | 查看记录端、采集端、实际层号 `layers`、本轮验证数 `saved` 和去重数 `deduplicated` |
 

@@ -238,8 +238,32 @@ async function refreshReplay() {
       partial: "部分确认",
       unavailable: "记录端不可用",
     };
-    $("recordStatus").textContent =
-      names[state.dataset] + " · " + state.count + " 条";
+    const session = state.recording || {};
+    const reasons = {
+      manual: "手动停止",
+      duration_seconds: "已到时",
+      max_samples: "已达条数上限",
+    };
+    const details = [names[state.dataset], "累计 " + state.count + " 条"];
+    if (session.max_samples)
+      details.push(
+        "本轮已分配 " + session.reserved + " / " + session.max_samples + " 条",
+      );
+    if (session.stop_reason) details.push(reasons[session.stop_reason]);
+    else if (session.expires_at && state.dataset === "enabled")
+      details.push(
+        "截止 " + new Date(session.expires_at * 1000).toLocaleString(),
+      );
+    $("recordStatus").textContent = details.join(" · ");
+    const active = ["starting", "enabled", "partial", "stopping"].includes(
+      state.dataset,
+    );
+    for (const input of $("recordOptions").querySelectorAll("input")) {
+      input.disabled = active;
+      if (active) input.value = session[input.name] ?? "";
+    }
+    $("recordStart").disabled = state.dataset !== "disabled";
+    $("recordStop").disabled = ["disabled", "stopping"].includes(state.dataset);
     $("replayStatus").textContent =
       (state.node || "未绑定回放服务") +
       " · " +
@@ -262,8 +286,28 @@ async function refreshReplay() {
   }
 }
 
+$("recordOptions").onsubmit = async (event) => {
+  event.preventDefault();
+  if ($("recordStart").disabled) return;
+  const options = {};
+  for (const [name, value] of new FormData(event.currentTarget)) {
+    if (value !== "") options[name] = Number(value);
+  }
+  if (!(options.sample_rate > 0)) {
+    $("recordStatus").textContent = "采样比例必须大于 0 且不超过 1";
+    return;
+  }
+  $("recordStart").disabled = true;
+  try {
+    await api("dataset/start", options);
+    await refreshReplay();
+  } catch (error) {
+    $("recordStatus").textContent = error.message;
+    $("recordStart").disabled = false;
+  }
+};
+
 for (const [button, route] of Object.entries({
-  recordStart: "dataset/start",
   recordStop: "dataset/stop",
   replayStart: "replay/start",
   replayStop: "replay/stop",
@@ -273,7 +317,8 @@ for (const [button, route] of Object.entries({
       await api(route, {});
       await refreshReplay();
     } catch (error) {
-      $("replayStatus").textContent = error.message;
+      $(button === "recordStop" ? "recordStatus" : "replayStatus").textContent =
+        error.message;
     }
   };
 }

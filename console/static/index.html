@@ -114,11 +114,39 @@
             记录共享实例的完整问答 Token
             ID。回放使用绑定的服务监测负载，每轮处理启动时已有的样本。
           </p>
-          <div class="row">
-            <button id="recordStart">开始记录</button>
-            <button id="recordStop">停止记录</button>
-            <span id="recordStatus"></span>
-          </div>
+          <form id="recordOptions">
+            <div class="recordLimits">
+              <label
+                >采样比例（0.1 表示 10%）<input
+                  type="number"
+                  name="sample_rate"
+                  min="0"
+                  max="1"
+                  step="any"
+                  value="1"
+                  required
+              /></label>
+              <label
+                >本轮最多记录（条）<input
+                  type="number"
+                  name="max_samples"
+                  min="1"
+                  placeholder="不限"
+              /></label>
+              <label
+                >记录时长（秒）<input
+                  type="number"
+                  name="duration_seconds"
+                  min="1"
+                  placeholder="不限"
+              /></label>
+            </div>
+            <div class="row">
+              <button id="recordStart" disabled>开始记录</button>
+              <button id="recordStop" type="button">停止记录</button>
+              <span id="recordStatus" role="status"></span>
+            </div>
+          </form>
           <div class="row">
             <button id="replayStart">开始低峰回放</button>
             <button id="replayStop">停止回放</button>

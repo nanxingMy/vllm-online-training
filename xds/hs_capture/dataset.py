@@ -3,21 +3,25 @@
 import logging
 import os
 import queue
+import random
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from .control import WorkerControl, _write
+from .control import WorkerControl, _write, reserve_dataset_slot
 
 log = logging.getLogger(__name__)
 
 
 class DatasetWriter:
+    dataset_protocol = 1
+
     def __init__(self, root, model, version):
         self.root = root / "dataset"
         self.model = model
         self.version = version
+        self.sampler = random.Random()
         self.queue = queue.Queue(maxsize=32)
         self.lock = threading.Lock()
         self.inflight = 0
@@ -26,16 +30,24 @@ class DatasetWriter:
         threading.Thread(target=self.write, daemon=True).start()
 
     def observe(self, source, task, params):
-        if not self.control.enabled or params.n != 1:
+        session = self.control.session
+        if session is None or not self.control.enabled or params.n != 1:
             return source
-        return self.record(source, task, params.output_kind.name == "DELTA")
+        rate = session.get("options", {}).get("sample_rate", 1.0)
+        if rate < 1 and self.sampler.random() >= rate:
+            return source
+        return self.record(source, task, params.output_kind.name == "DELTA", session["generation"])
 
-    async def record(self, source, task, delta):
+    def active(self, generation):
+        session = self.control.session
+        return session is not None and session["generation"] == generation and self.control.enabled
+
+    async def record(self, source, task, delta, generation):
         output = []
         async for result in source:
             if output is not None:
                 try:
-                    if not self.control.enabled or len(result.outputs) != 1:
+                    if not self.active(generation) or len(result.outputs) != 1:
                         output = None
                     else:
                         choice = result.outputs[0]
@@ -47,36 +59,42 @@ class DatasetWriter:
                                 task.request.prompt_token_ids,
                                 output if delta else choice.token_ids,
                                 choice.finish_reason,
+                                generation,
                             )
                 except Exception:
                     output = None
                     log.exception("Skipping dataset observation")
             yield result
 
-    def submit(self, rid, prompt, response, finish):
+    def submit(self, rid, prompt, response, finish, generation):
         if not prompt or not response:
             return
         with self.lock:
-            if not self.control.enabled or self.queue.full():
+            if not self.active(generation) or self.queue.full():
                 return
-            self.queue.put_nowait(
-                dict(
-                    request_id=rid,
-                    model=self.model,
-                    version=self.version,
-                    timestamp=time.time(),
-                    finish_reason=finish,
-                    prompt_token_ids=list(prompt),
-                    output_token_ids=list(response),
-                )
+            record = dict(
+                dataset_generation=generation,
+                request_id=rid,
+                model=self.model,
+                version=self.version,
+                timestamp=time.time(),
+                finish_reason=finish,
+                prompt_token_ids=list(prompt),
+                output_token_ids=list(response),
             )
+            capped = "max_samples" in self.control.session.get("options", {})
+            self.queue.put_nowait((record, capped))
             self.inflight += 1
 
     def write(self):
         while True:
-            record = self.queue.get()
+            record, capped = self.queue.get()
             try:
                 self.root.mkdir(mode=0o700, exist_ok=True)
+                if capped and not reserve_dataset_slot(
+                    self.control.directory, record["dataset_generation"], record["timestamp"]
+                ):
+                    continue
                 key = uuid.uuid4().hex
                 _write(self.root / (key + ".json"), record, permissions=0o600)
             except Exception:

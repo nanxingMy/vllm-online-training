@@ -7,8 +7,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field
 
-from .control import capture_status
+from .control import DatasetConflict, DatasetOptionsError, capture_status
 
 _bearer = HTTPBearer(auto_error=False)
 _slots = BoundedSemaphore(2)
@@ -29,12 +30,30 @@ def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depend
 router = APIRouter(tags=["hidden-states"], dependencies=[Depends(authorize)])
 
 
-def _control(response, enable=None, *, dataset=False):
+class RecordingOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sample_rate: float = Field(
+        default=1.0, gt=0, le=1, description="Probability per eligible request"
+    )
+    max_samples: int | None = Field(
+        default=None, gt=0, description="Shared limit across recording workers"
+    )
+    duration_seconds: int | None = Field(
+        default=None, gt=0, description="Time from start in seconds"
+    )
+
+
+def _control(response, enable=None, *, dataset=False, options=None):
     root = os.getenv("VLLM_HS_DIR")
     if not root or not _slots.acquire(blocking=False):
         raise HTTPException(503, "Capture control unavailable")
     try:
-        status = capture_status(root, enable, dataset=dataset)
+        status = capture_status(root, enable, dataset=dataset, options=options)
+    except DatasetOptionsError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except DatasetConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise HTTPException(503, "Capture control unavailable") from exc
     finally:
@@ -63,8 +82,9 @@ def dataset_status(response: Response):
 
 
 @router.post("/dataset/start")
-def dataset_start(response: Response):
-    return _control(response, True, dataset=True)
+def dataset_start(response: Response, options: RecordingOptions | None = None):
+    values = options.model_dump(exclude_unset=True) if options is not None else {}
+    return _control(response, True, dataset=True, options=values)
 
 
 @router.post("/dataset/stop")
