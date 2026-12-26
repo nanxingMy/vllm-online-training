@@ -31,7 +31,7 @@ def apply_patch(cwd, strip, patch):
         subprocess.run([*command, "--forward"], cwd=cwd, check=True, stdout=subprocess.PIPE)
 
 
-def overlay(sources, *, patcher=apply_patch):
+def overlay(sources, *, patcher=apply_patch, verify_registration=False):
     """Patch copies of this image's registries, preserving its existing XDS patches."""
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
@@ -53,7 +53,7 @@ def overlay(sources, *, patcher=apply_patch):
             and b"from vllm_xds_engine.hidden_states_patch import register" in spawn
             and b"_apply_patch_safely(XDSHiddenStates)" in spawn
         )
-        if not registered:
+        if verify_registration or not registered:
             patches.append((stage, "-p3", PATCH))
         for cwd, strip, patch in patches:
             patcher(cwd, strip, patch)

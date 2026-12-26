@@ -49,6 +49,58 @@ def read(root, path):
     return path.read_bytes() if path.exists() else None
 
 
+class TargetBranch:
+    """Compare the selected checkout to its pinned commit without touching the index."""
+
+    def __init__(self, root, expected):
+        self.root = root
+        self.commit = None
+        self.pending = []
+        if not any((p / ".git").exists() for p in (root, *root.parents)):
+            if expected:
+                raise ValueError("目标目录不在 Git 仓库中，无法核对分支")
+            print("目标没有 Git 历史，仅检查工作区文件")
+            return
+        self.branch = self.git("branch", "--show-current").decode().strip()
+        if expected and self.branch != expected:
+            raise ValueError(f"目标当前分支为 {self.branch or 'detached HEAD'}，预期为 {expected}")
+        self.commit = self.git("rev-parse", "--verify", "HEAD").decode().strip()
+        print(f"目标分支 {self.branch or 'detached HEAD'}，提交 {self.commit[:12]}")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "--literal-pathspecs", *args], cwd=self.root, capture_output=True, check=True
+        ).stdout
+
+    def compare(self, path, old, desired):
+        if not self.commit:
+            return False
+        name = path.relative_to(self.root).as_posix()
+        entry = self.git("ls-tree", "-z", self.commit, "--", name)
+        committed = None
+        if entry:
+            mode, kind, oid = entry.split(b"\t", 1)[0].split()
+            if kind != b"blob" or mode not in (b"100644", b"100755"):
+                raise ValueError(f"目标提交中的文件类型不安全 {name}")
+            committed = lf(self.git("cat-file", "blob", oid.decode()))
+        if committed != desired:
+            self.pending.append(name)
+            print("提交中缺少" if committed is None else "提交内容有差异", name)
+        current = lf(old) if old is not None else None
+        if current != desired:
+            staged = self.git("diff", "--cached", "--name-only", "-z", self.commit, "--", name)
+            if staged or (committed is not None and current != committed):
+                raise ValueError(f"{name} 有未提交修改，请先保存或合并，未覆盖")
+        return committed is not None
+
+    def verify(self):
+        if self.commit and (
+            self.git("rev-parse", "--verify", "HEAD").decode().strip() != self.commit
+            or self.git("branch", "--show-current").decode().strip() != self.branch
+        ):
+            raise ValueError("预检期间目标分支或提交发生变化，请重试")
+
+
 def known_version(source, data):
     """Recognize unmodified files from earlier adapter revisions, including CRLF checkouts."""
     name = source.relative_to(ROOT).as_posix()
@@ -101,7 +153,7 @@ def apply_hunks(cwd, strip, patch):
         raise ValueError(f"补丁为空或格式不匹配 {patch.name}")
 
 
-def plan(args):
+def plan(args, branch):
     root = args.target.resolve(strict=True)
     vllm = locate(
         root,
@@ -130,7 +182,7 @@ def plan(args):
         if data is None:
             raise ValueError(f"缺少 {target(key).relative_to(root)}")
         sources[key] = lf(data)
-    files = adapter.overlay(sources, patcher=apply_hunks)
+    files = adapter.overlay(sources, patcher=apply_hunks, verify_registration=True)
     for key, marker in (
         (adapter.REGISTRIES[0], b'manager.register("XDSHiddenStates",'),
         (adapter.REGISTRIES[1], b"class XDSHiddenStates:"),
@@ -146,10 +198,16 @@ def plan(args):
     def add(path, data, source=None):
         old = read(root, path)
         data = lf(data)
+        tracked = branch.compare(path, old, data)
         if old is not None:
             if lf(old) == data:
                 return
-            if source and not args.overwrite_adapter and not known_version(source, lf(old)):
+            if (
+                source
+                and not tracked
+                and not args.overwrite_adapter
+                and not known_version(source, lf(old))
+            ):
                 raise ValueError(
                     f"{path.relative_to(root)} 有自定义内容，确认后可用 --overwrite-adapter 覆盖"
                 )
@@ -206,11 +264,18 @@ def replace(path, data):
 
 def sync(args):
     root = args.target.resolve(strict=True)
-    changes = plan(args)
+    branch = TargetBranch(root, args.branch)
+    changes = plan(args, branch)
+    branch.verify()
+    if branch.commit:
+        print(f"当前提交与同步结果有 {len(branch.pending)} 个文件不同")
     for path, (old, _) in changes.items():
         print("新增" if old is None else "更新", path.relative_to(root))
     if args.dry_run or not changes:
-        print(f"预览变更 {len(changes)} 个文件" if changes else "已同步，无需修改")
+        if not changes and branch.pending:
+            print("工作区已同步，分支尚未提交这些差异")
+        else:
+            print(f"预览变更 {len(changes)} 个文件" if changes else "已同步，无需修改")
         return
     written = []
     created = set()
@@ -242,6 +307,7 @@ def sync(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True, help="XDS 源码仓根目录")
+    parser.add_argument("--branch", help="校验目标分支名，分支不匹配时退出，不切换分支")
     parser.add_argument("--dry-run", action="store_true", help="只预览变更")
     parser.add_argument("--package", type=Path, help="xds Python 包目录，相对目标根目录")
     parser.add_argument("--vllm-xds", type=Path, help="vllm_xds 目录，相对目标根目录")

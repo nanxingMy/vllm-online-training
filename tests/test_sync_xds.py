@@ -197,6 +197,55 @@ def register_subprocess_patches():
         self.assertIn("无需修改", self.run_cli("--with-chart"))
         self.assertEqual((self.chart / "values.yaml").read_text(), "existing: true\n")
 
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=self.root,
+        )
+
+    def init_branch(self):
+        self.git("init", "-q", "-b", "feature/hs")
+        self.git("add", ".")
+        self.git("commit", "-qm", "XDS branch")
+
+    def test_committed_fork_is_replaced_and_uncommitted_result_is_reported(self):
+        self.run_cli()
+        latest = self.module.read_bytes()
+        self.write(self.module, "# independently implemented version\n")
+        self.init_branch()
+        commit = self.git("rev-parse", "HEAD")
+        preview = self.run_cli("--branch", "feature/hs", "--dry-run")
+        self.assertIn("feature/hs", preview)
+        self.assertIn("提交内容有差异", preview)
+        self.assertIn("预览变更 1 个文件", preview)
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.run_cli("--branch", "feature/hs")
+        self.assertEqual(latest, self.module.read_bytes())
+        self.assertIn("尚未提交", self.run_cli())
+        self.assertEqual(self.git("rev-parse", "HEAD"), commit)
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+        self.git("commit", "-qam", "Update adapter")
+        self.assertIn("有 0 个文件不同", self.run_cli())
+
+    def test_registration_markers_alone_do_not_prove_matching_implementation(self):
+        self.run_cli()
+        registry = self.registry / "patch_registration.py"
+        self.write(registry, registry.read_text().replace("        register()", "        wrong()"))
+        self.init_branch()
+        self.run_cli(fail=True)
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+
+    def test_wrong_branch_and_local_edits_block_sync(self):
+        self.write(self.module, "# committed\n")
+        self.init_branch()
+        self.assertIn("预期为", self.run_cli("--branch", "different", fail=True))
+        self.write(self.module, "# edited locally\n")
+        self.assertIn("未提交修改", self.run_cli(fail=True))
+        self.git("add", ".")
+        self.write(self.module, "# committed\n")
+        self.assertIn("未提交修改", self.run_cli(fail=True))
+        self.assertFalse((self.engine / "hidden_states_patch.py").exists())
+
     def test_previous_release(self):
         if not (sync_xds.ROOT / ".git").exists():
             self.skipTest("Needs adapter Git history")
