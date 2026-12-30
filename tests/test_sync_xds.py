@@ -188,9 +188,23 @@ def register_subprocess_patches():
         self.assertNotIn("hs-control", template.read_text())
         self.assertIn("2 个文件", self.run_cli("--with-chart"))
         self.assertIn("hs-control", template.read_text())
+        # Simulate the previous release, with mounts but no global defaults.
+        upgraded = {}
+        for path in (self.chart / "templates").glob("*.yaml"):
+            upgraded[path] = path.read_text()
+            lines = upgraded[path].splitlines(keepends=True)
+            start = next(i for i, line in enumerate(lines) if "$hs := $.Values.global.storage" in line)
+            end = next(i for i, line in enumerate(lines) if "$values = mergeOverwrite" in line)
+            del lines[start:end + 2]
+            path.write_text("".join(lines))
+        self.assertEqual(len(upgraded), 2)
+        self.assertIn("2 个文件", self.run_cli("--with-chart"))
+        for path, content in upgraded.items():
+            self.assertEqual(path.read_text(), content)
         expected = template.read_bytes()
         partial = template.read_text().splitlines(keepends=True)
-        del partial[2:6]
+        start = next(i for i, line in enumerate(partial) if "with $values.hsDataset" in line)
+        del partial[start:start + 4]
         template.write_text("".join(partial))
         self.assertIn("1 个文件", self.run_cli("--with-chart"))
         self.assertEqual(template.read_bytes(), expected)

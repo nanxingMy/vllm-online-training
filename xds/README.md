@@ -117,27 +117,17 @@ PYTHON
 
 ## 2. 配置业务实例
 
-[启用示例](deploy_template/xds_template/k8s/xds-cluster/values.enabled.example.yaml) 保留了现场的 keepalive 配置。在 card 模式下，将以下条目合并到 `workerGroups.taskExecutorGroup-card.containerEnv`，保留已有项。Helm 会整体替换列表，不能直接用片段覆盖。检查 Prefill 和 Decode 的 containerEnvOverrides。
+XDS 1.0.20 的 card 模式可用 `python3 tools/sync_xds.py --target ../XDS --with-chart` 安装或升级 FE 和 Ray 两个模板。已装旧补丁时也使用该命令，避免重复应用已有挂载。将[启用示例](deploy_template/xds_template/k8s/xds-cluster/values.enabled.example.yaml)中的三个字段合并到现有 `global.storage`，无需覆盖任何环境变量列表。
 
-```yaml
-- name: VLLM_HS_DIR
-  value: "${VLLM_HS_DIR}"
-- name: VLLM_HS_LAYERS
-  value: "36,37,38,last"
-```
+- `hsHostPath` 指向所有节点可访问的同一共享目录，Web 的 `HS_ROOT` 也要指向这份数据。
+- `hsMountPath` 指定容器内目录。前端仅挂载其中的 `.hs-control`，Prefill 和 Decode 挂载整个目录。
+- `hsLayers` 是从 1 开始的层号字符串。示例 `32,36,38,40` 需要模型至少有 40 层，也可用 `last` 表示最后一层。
 
-Helm 不会展开环境变量。先把示例占位符替换为部署方指定的实际目录。目录留空时 runner 不导入采集模块。开启后按 1 起始的辅助层边界采集，last 取模型深度，示例要求深度大于 38。层号留空时深度至少 26 的模型默认采集 8、16、26，较浅模型采集最后一层。修改环境变量后由业务方按原流程重启。
+三个字段全部省略或留空时沿用原有配置，只提供部分字段会导致渲染失败。迁移时检查旧的 `hsDataset`、worker 的非空采集环境变量和各组 `containerEnvOverrides`，这些显式配置优先。要统一使用全局值，请移除旧的采集覆盖项，保留其他环境变量。不要将采集变量放入 `common.containerEnv`。
 
 配置目录和层号后，worker 默认关闭采集。Web 通过 HTTP 调用 XDS 前端，由前端发布实例级启停命令，只有低峰回放可以采集，只采本轮标记的 Prefill 行，队列满时跳过当前批次。管理端与 worker 需能读写同一个实例目录下的控制文件。详见[回放接口与状态](../README.md#回放接口与状态)。
 
-如果输出目录已经挂载，可直接使用已有的容器路径。如果需要单独挂载宿主机共享目录，在 XDS 源码根目录应用 [Chart 挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)：
-
-```bash
-MOUNT_PATCH="$ADAPTER/deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch"
-git apply --check "$MOUNT_PATCH" && git apply "$MOUNT_PATCH"
-```
-
-在部署 values 的 `workerGroups.taskExecutorGroup-card.hsDataset` 下填写 `hostPath` 和 `mountPath`，分别对应宿主机已有的共享目录和容器内的可写目录。`mountPath` 与 `VLLM_HS_DIR` 填同一个值。补丁在 card 模式下给每个 Prefill 和 Decode 追加卷和挂载，保留原有列表。省略 `hsDataset` 即使用原来的挂载。升级旧镜像时先部署新采集代码，再移除旧的请求筛选配置，以免旧 worker 在重启后采集普通请求。
+手动集成到未打补丁的源码时，同时应用 [Ray 补丁](deploy_template/xds_template/k8s/xds-cluster/hs-dataset.patch)和[前端补丁](deploy_template/xds_template/k8s/xds-cluster/hs-frontend.patch)。旧版按角色配置仍可使用。升级旧镜像时先部署新采集代码，再移除旧的请求筛选配置，以免旧 worker 在重启后采集普通请求。
 
 ### Kubernetes XDS 管理接口
 
@@ -169,12 +159,14 @@ Web 调用启动接口时传 `{"mode":"replay","managed":true}`，随后每 10 �
 独立的 XDS FrontendExecutor 提供以下接口，与推理共用服务地址。每个实例使用独立的数据目录。所有前端副本与 GPU worker 必须访问同一个 `.hs-control` 目录，底层文件系统需要支持共享文件锁和原子重命名，节点时钟需要同步。
 
 1. 将 [路由注册补丁](frontend/register_capture.patch) 和采集包一起出包。使用 `prepare_package.py` 时会自动接入镜像中已有的 `frontend_executor.py`。仅含推理 worker 的旧镜像可继续构建采集包。
-2. 在 XDS 源码根目录应用 [前端挂载补丁](deploy_template/xds_template/k8s/xds-cluster/hs-frontend.patch)。将 `feTemplate.hsDataset.hostPath` 和 `mountPath` 设为该实例 worker 的宿主共享目录和容器目录。预先在共享目录下创建 `.hs-control`，仅允许前端及 worker 的服务用户或共享组访问和写入目录；共享的 `lock` 文件需允许两者打开写入。前端只挂载此控制子目录。
-3. 在部署的命名空间生成管理令牌，并将下方条目合并到原有 `feTemplate.containerEnv`。将同一个 Secret 作为 `XDS_HS_CONTROL_TOKEN` 注入 Web 后端。令牌仅提供给前端和有权启停采集的调用方。
+2. 预先在共享目录下创建 `.hs-control`，仅允许前端及 worker 的服务用户或共享组访问和写入目录；共享的 `lock` 文件需允许两者打开写入。前端只挂载此控制子目录。
+3. 全局配置启用时，前端自动引用 `xds-hs-control` 的 `token` 键。若已有显式令牌配置则沿用。仅在 Secret 不存在时执行下方创建命令。将同一个 Secret 作为 `XDS_HS_CONTROL_TOKEN` 注入 Web 后端。令牌仅提供给前端和有权启停采集的调用方。
 
 ```bash
 kubectl -n "$NS" create secret generic xds-hs-control --from-file=token=<(openssl rand -hex 32 | tr -d '\n')
 ```
+
+仅旧版按角色配置需手动向 `feTemplate.containerEnv` 添加以下条目。
 
 ```yaml
 - name: XDS_HS_CONTROL_TOKEN

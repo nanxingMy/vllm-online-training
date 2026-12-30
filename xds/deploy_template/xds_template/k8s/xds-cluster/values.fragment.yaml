@@ -1,8 +1,6 @@
-# Merge these entries by name into values.yaml. Preserve all existing entries.
-workerGroups:
-  taskExecutorGroup-card:
-    containerEnv:
-      - name: VLLM_HS_DIR
-        value: ""
-      - name: VLLM_HS_LAYERS
-        value: ""
+# Merge these keys into the existing global.storage map. Empty disables global defaults.
+global:
+  storage:
+    hsHostPath: ""
+    hsMountPath: ""
+    hsLayers: ""

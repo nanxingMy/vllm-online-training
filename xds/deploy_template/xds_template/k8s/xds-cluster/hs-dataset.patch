@@ -1,6 +1,36 @@
 --- a/deploy_template/xds_template/k8s/xds-cluster/templates/raycluster-cluster.yaml
 +++ b/deploy_template/xds_template/k8s/xds-cluster/templates/raycluster-cluster.yaml
-@@ -557,4 +557,8 @@
+@@ -546,4 +546,29 @@
+         containers:
+           - name: ray-worker
++            {{- $hs := $.Values.global.storage | default dict }}
++            {{- if or $hs.hsHostPath $hs.hsMountPath $hs.hsLayers }}
++              {{- if not (and $hs.hsHostPath $hs.hsMountPath $hs.hsLayers) }}
++                {{- fail "global.storage requires hsHostPath, hsMountPath and hsLayers together" }}
++              {{- end }}
++              {{- $dataset := $values.hsDataset | default (dict "hostPath" $hs.hsHostPath "mountPath" $hs.hsMountPath) }}
++              {{- $env := list }}
++              {{- $seen := dict }}
++              {{- range $.Values.common.containerEnv }}
++                {{- $_ := set $seen .name true }}
++              {{- end }}
++              {{- range $values.containerEnv }}
++                {{- if or .value .valueFrom (not (has .name (list "VLLM_HS_DIR" "VLLM_HS_LAYERS"))) }}
++                  {{- $env = append $env . }}
++                  {{- $_ := set $seen .name true }}
++                {{- end }}
++              {{- end }}
++              {{- if not (hasKey $seen "VLLM_HS_DIR") }}
++                {{- $env = append $env (dict "name" "VLLM_HS_DIR" "value" $dataset.mountPath) }}
++              {{- end }}
++              {{- if not (hasKey $seen "VLLM_HS_LAYERS") }}
++                {{- $env = append $env (dict "name" "VLLM_HS_LAYERS" "value" (toString $hs.hsLayers)) }}
++              {{- end }}
++              {{- $values = mergeOverwrite (omit $values "hsDataset" "containerEnv") (dict "hsDataset" $dataset "containerEnv" $env) }}
++            {{- end }}
+             {{- if $values.volumeMounts }}
+             volumeMounts: {{- toYaml $values.volumeMounts | nindent 12 }}
+@@ -557,4 +582,8 @@
              {{- end }}
              {{- end }}
 +            {{- with $values.hsDataset }}
@@ -9,7 +39,7 @@
 +            {{- end }}
              {{- else }}
              volumeMounts:
-@@ -567,4 +571,8 @@
+@@ -567,4 +596,8 @@
                - mountPath: {{ $.Values.global.storage.mountPath }}
                  name: local-volume
 +              {{- with $values.hsDataset }}
@@ -18,7 +48,7 @@
 +              {{- end }}
                {{- if $values.ems }}
                {{- if $values.ems.enable }}
-@@ -1274,4 +1282,10 @@
+@@ -1274,4 +1307,10 @@
            {{- end }}
          {{- end }}
 +        {{- with $values.hsDataset }}
