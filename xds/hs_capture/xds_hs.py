@@ -63,18 +63,7 @@ class Capture:
             raise RuntimeError("Cannot identify speculator aux layers")
         self.all_layers = tuple(sorted(set(original).union(layers)))
         self.layers = layers
-        self.original = original
-        self.rank = rank
-        self.cut = getattr(holder, "decoder_replay_start", n + 1)
         self.replay = getattr(holder, "decoder_replay_layers", None)
-        self.meta = dict(
-            schema="xds-hs-1",
-            model=str(runner.model_config.model),
-            architecture=type(model).__name__,
-            host=socket.gethostname(),
-            layers=json.dumps(layers),
-            tp_rank=str(rank),
-        )
         self.writer = None
         self.draft_indices = tuple(self.all_layers.index(i) for i in original)
         self.capture_indices = tuple(self.all_layers.index(i) for i in layers)
@@ -104,7 +93,16 @@ class Capture:
         # The native route must survive every subsequent capture-side failure.
         if not rank:
             try:
-                self.writer = BatchWriter(config, self.meta, self.cut)
+                metadata = dict(
+                    schema="xds-hs-1",
+                    model=str(runner.model_config.model),
+                    architecture=type(model).__name__,
+                    host=socket.gethostname(),
+                    layers=json.dumps(layers),
+                    tp_rank=str(rank),
+                )
+                replay_start = getattr(holder, "decoder_replay_start", n + 1)
+                self.writer = BatchWriter(config, metadata, replay_start)
             except Exception:
                 _report("HS writer unavailable; preserving native output routing")
         with suppress(Exception):
@@ -119,7 +117,7 @@ class Capture:
 
     def draft(self, aux):
         """Route native outputs even when the writer is permanently disabled."""
-        if not self.original:
+        if not self.draft_indices:
             return None
         if type(aux) in (list, tuple) and len(aux) == len(self.all_layers):
             return [aux[i] for i in self.draft_indices]
