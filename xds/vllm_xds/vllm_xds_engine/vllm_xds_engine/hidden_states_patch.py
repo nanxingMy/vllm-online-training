@@ -116,9 +116,19 @@ def _install():
     namespace = {}
     exec(compile(tree, "<XDS hidden states runner>", "exec"), vars(model_runner), namespace)
     replacement = namespace[cls.__name__]
+    import sys
+
+    verified = sys.modules.get("vllm_xds_patch.vllm.v1.spec_decode.verified_tokens")
+    through_verified = (
+        verified is not None
+        and cls.sample_tokens is verified.XDSVerifiedTokensModelRunner.sample_tokens
+        and cls.sample_tokens.__globals__ is vars(verified)
+    )
     bindings = {}
     for name in METHODS:
         original = getattr(cls, name)
+        if name == "sample_tokens" and through_verified:
+            original = verified._original_sample_tokens
         candidate = getattr(replacement, name)
         # Preserve third-party patches including additional decorator layers.
         wrapped = candidate
@@ -135,7 +145,10 @@ def _install():
         bindings[name] = candidate
     # Registration runs at process startup, before the worker constructs a runner.
     for name, method in bindings.items():
-        setattr(cls, name, method)
+        if name == "sample_tokens" and through_verified:
+            verified._original_sample_tokens = method
+        else:
+            setattr(cls, name, method)
     cls._xds_hs_patch_installed = True
 
 
