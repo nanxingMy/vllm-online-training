@@ -1,0 +1,45 @@
+{
+  "global": {
+    "storage": {
+      "hostPath": "/mnt/paas",
+      "hsHostPath": "/mnt/mtp/sfs/n30008093/hidden-states-1214-e6f4f3a",
+      "hsMountPath": "/home/service/works/hs_dataset",
+      "hsLayers": "32,36,38,40"
+    },
+    "imagePullSecrets": [
+      {
+        "name": "cross-region-secret"
+      }
+    ],
+    "imageRegistry": "swr.cn-southwest-2.myhuaweicloud.com/dataartsfabric"
+  },
+  "feTemplate": {
+    "nodeSelector": {
+      "pipeline-east4-d2": "true"
+    }
+  },
+  "head": {
+    "nodeSelector": {
+      "pipeline-east4-d2": "true"
+    }
+  },
+  "workerGroups": {
+    "ctrlGroup": {
+      "maxReplicas": 3,
+      "minReplicas": 3,
+      "nodeSelector": {
+        "pipeline-east4-d2": "true"
+      }
+    },
+    "frontGroup": {
+      "nodeSelector": {
+        "pipeline-east4-d2": "true"
+      }
+    },
+    "jobExecutorGroup": {
+      "nodeSelector": {
+        "pipeline-east4-d2": "true"
+      }
+    }
+  }
+}
